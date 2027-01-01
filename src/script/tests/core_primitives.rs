@@ -1357,7 +1357,7 @@ fn language_servers_are_opt_in_by_default() {
     for src in crate::runtime::startup_scripts() {
         let out = engine.eval(src).expect("a startup script failed to load");
         for c in out.commands {
-            if let EditorCommand::SetLsp(lang, ..) = c {
+            if let EditorCommand::Lsp(LspCmd::SetServer(lang, ..)) = c {
                 configured.push(lang);
             }
         }
@@ -2824,8 +2824,9 @@ fn lsp_config_wrapper_registers_languages_and_formatters() {
         .unwrap()
         .commands;
     assert!(
-        cmds.iter()
-            .any(|c| matches!(c, EditorCommand::SetLspFormatOnSave(l, true) if l == "go")),
+        cmds.iter().any(
+            |c| matches!(c, EditorCommand::Lsp(LspCmd::SetFormatOnSave(l, true)) if l == "go")
+        ),
         "'lsp format-on-save should enable the Rust path: {cmds:?}"
     );
     // …and registers no shell formatter for .go.
@@ -3648,7 +3649,9 @@ mod audit_fixes {
             .unwrap();
 
         let init_json = res.commands.iter().find_map(|c| match c {
-            EditorCommand::SetLspInitOptions(lang, json) if lang == "rust" => Some(json.as_str()),
+            EditorCommand::Lsp(LspCmd::SetInitOptions(lang, json)) if lang == "rust" => {
+                Some(json.as_str())
+            }
             _ => None,
         });
         let init_val: serde_json::Value =
@@ -3656,7 +3659,9 @@ mod audit_fixes {
         assert_eq!(init_val["check"]["command"], "clippy");
 
         let settings_json = res.commands.iter().find_map(|c| match c {
-            EditorCommand::SetLspSettings(lang, json) if lang == "rust" => Some(json.as_str()),
+            EditorCommand::Lsp(LspCmd::SetSettings(lang, json)) if lang == "rust" => {
+                Some(json.as_str())
+            }
             _ => None,
         });
         let settings_val: serde_json::Value =
@@ -3669,11 +3674,11 @@ mod audit_fixes {
             .unwrap();
         assert!(cleared.commands.iter().any(|c| matches!(
             c,
-            EditorCommand::SetLspInitOptions(lang, s) if lang == "rust" && s.is_empty()
+            EditorCommand::Lsp(LspCmd::SetInitOptions(lang, s)) if lang == "rust" && s.is_empty()
         )));
         assert!(cleared.commands.iter().any(|c| matches!(
             c,
-            EditorCommand::SetLspSettings(lang, s) if lang == "rust" && s.is_empty()
+            EditorCommand::Lsp(LspCmd::SetSettings(lang, s)) if lang == "rust" && s.is_empty()
         )));
 
         // `lsp--live-debounce-ms` defaults to 300 and respects `lsp-live-debounce-ms`.

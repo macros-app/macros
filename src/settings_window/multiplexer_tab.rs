@@ -65,7 +65,10 @@ impl SettingsWindow {
             return;
         }
 
-        dispatch_multiplexer_command(EditorCommand::MultiplexerHostCreatePairing, cx);
+        dispatch_multiplexer_command(
+            EditorCommand::Multiplexer(crate::script::MultiplexerCmd::HostCreatePairing),
+            cx,
+        );
         let updated = self.current_multiplexer_snapshot(cx);
         if !updated.pairing_uri.is_empty() {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(updated.pairing_uri.clone()));
@@ -88,7 +91,10 @@ impl SettingsWindow {
 
     /// Revoke the currently active pairing code.
     pub(super) fn revoke_pairing_code(&mut self, cx: &mut Context<Self>) {
-        dispatch_multiplexer_command(EditorCommand::MultiplexerHostRevokePairing, cx);
+        dispatch_multiplexer_command(
+            EditorCommand::Multiplexer(crate::script::MultiplexerCmd::HostRevokePairing),
+            cx,
+        );
         self.status_note = Some(StatusNote::Info("Pairing code revoked".into()));
         cx.notify();
     }
@@ -131,7 +137,10 @@ impl SettingsWindow {
                 "Stop Hosting",
                 ButtonStyle::Danger,
                 |this, cx| {
-                    dispatch_multiplexer_command(EditorCommand::MultiplexerHostStop, cx);
+                    dispatch_multiplexer_command(
+                        EditorCommand::Multiplexer(crate::script::MultiplexerCmd::HostStop),
+                        cx,
+                    );
                     this.status_note = Some(StatusNote::Info("Server stopped".into()));
                     cx.notify();
                 },
@@ -146,9 +155,9 @@ impl SettingsWindow {
                 ButtonStyle::Primary,
                 move |this, cx| {
                     dispatch_multiplexer_command(
-                        EditorCommand::MultiplexerHostStart {
+                        EditorCommand::Multiplexer(crate::script::MultiplexerCmd::HostStart {
                             transport: tr.clone(),
-                        },
+                        }),
                         cx,
                     );
                     this.status_note = Some(StatusNote::StartingServer);
@@ -386,10 +395,12 @@ impl SettingsWindow {
                     220.,
                     |_, val, cx| {
                         dispatch_multiplexer_command(
-                            EditorCommand::MultiplexerSetConfigField {
-                                key: "transport".into(),
-                                value: val,
-                            },
+                            EditorCommand::Multiplexer(
+                                crate::script::MultiplexerCmd::SetConfigField {
+                                    key: "transport".into(),
+                                    value: val,
+                                },
+                            ),
                             cx,
                         );
                     },
@@ -464,10 +475,12 @@ impl SettingsWindow {
                     180.,
                     |_, val, cx| {
                         dispatch_multiplexer_command(
-                            EditorCommand::MultiplexerSetConfigField {
-                                key: "auth-policy".into(),
-                                value: val,
-                            },
+                            EditorCommand::Multiplexer(
+                                crate::script::MultiplexerCmd::SetConfigField {
+                                    key: "auth-policy".into(),
+                                    value: val,
+                                },
+                            ),
                             cx,
                         );
                     },
@@ -505,10 +518,12 @@ impl SettingsWindow {
                     cfg.ephemeral,
                     |_, next, cx| {
                         dispatch_multiplexer_command(
-                            EditorCommand::MultiplexerSetConfigField {
-                                key: "ephemeral".into(),
-                                value: if next { "true" } else { "false" }.into(),
-                            },
+                            EditorCommand::Multiplexer(
+                                crate::script::MultiplexerCmd::SetConfigField {
+                                    key: "ephemeral".into(),
+                                    value: if next { "true" } else { "false" }.into(),
+                                },
+                            ),
                             cx,
                         );
                     },
@@ -567,10 +582,10 @@ impl SettingsWindow {
                 168.,
                 |_, val, cx| {
                     dispatch_multiplexer_command(
-                        EditorCommand::MultiplexerSetConfigField {
+                        EditorCommand::Multiplexer(crate::script::MultiplexerCmd::SetConfigField {
                             key: "resize-policy".into(),
                             value: val,
-                        },
+                        }),
                         cx,
                     );
                 },
@@ -590,10 +605,10 @@ impl SettingsWindow {
                 cfg.auto_start,
                 |_, next, cx| {
                     dispatch_multiplexer_command(
-                        EditorCommand::MultiplexerSetConfigField {
+                        EditorCommand::Multiplexer(crate::script::MultiplexerCmd::SetConfigField {
                             key: "auto-start".into(),
                             value: if next { "true" } else { "false" }.into(),
-                        },
+                        }),
                         cx,
                     );
                 },
@@ -674,7 +689,11 @@ impl SettingsWindow {
                             ButtonStyle::Danger,
                             move |this, cx| {
                                 dispatch_multiplexer_command(
-                                    EditorCommand::MultiplexerHostRevokeToken(dev_id.clone()),
+                                    EditorCommand::Multiplexer(
+                                        crate::script::MultiplexerCmd::HostRevokeToken(
+                                            dev_id.clone(),
+                                        ),
+                                    ),
                                     cx,
                                 );
                                 this.status_note =
@@ -704,10 +723,10 @@ impl SettingsWindow {
                 cfg.auto_reconnect,
                 |_, next, cx| {
                     dispatch_multiplexer_command(
-                        EditorCommand::MultiplexerSetConfigField {
+                        EditorCommand::Multiplexer(crate::script::MultiplexerCmd::SetConfigField {
                             key: "auto-reconnect".into(),
                             value: if next { "true" } else { "false" }.into(),
-                        },
+                        }),
                         cx,
                     );
                 },
@@ -803,11 +822,15 @@ impl SettingsWindow {
                                 ButtonStyle::Secondary,
                                 move |this, cx| {
                                     dispatch_multiplexer_command(
-                                        EditorCommand::MultiplexerFocusHost(if is_focused {
-                                            String::new()
-                                        } else {
-                                            focus_alias.clone()
-                                        }),
+                                        EditorCommand::Multiplexer(
+                                            crate::script::MultiplexerCmd::FocusHost(
+                                                if is_focused {
+                                                    String::new()
+                                                } else {
+                                                    focus_alias.clone()
+                                                },
+                                            ),
+                                        ),
                                         cx,
                                     );
                                     this.status_note = None;
@@ -823,7 +846,11 @@ impl SettingsWindow {
                             ButtonStyle::Secondary,
                             move |this, cx| {
                                 dispatch_multiplexer_command(
-                                    EditorCommand::MultiplexerDisconnect(disc_alias.clone()),
+                                    EditorCommand::Multiplexer(
+                                        crate::script::MultiplexerCmd::Disconnect(
+                                            disc_alias.clone(),
+                                        ),
+                                    ),
                                     cx,
                                 );
                                 this.status_note = None;
@@ -838,11 +865,19 @@ impl SettingsWindow {
                             ButtonStyle::Danger,
                             move |this, cx| {
                                 dispatch_multiplexer_command(
-                                    EditorCommand::MultiplexerDisconnect(forget_alias.clone()),
+                                    EditorCommand::Multiplexer(
+                                        crate::script::MultiplexerCmd::Disconnect(
+                                            forget_alias.clone(),
+                                        ),
+                                    ),
                                     cx,
                                 );
                                 dispatch_multiplexer_command(
-                                    EditorCommand::MultiplexerRemoveSavedHost(forget_alias.clone()),
+                                    EditorCommand::Multiplexer(
+                                        crate::script::MultiplexerCmd::RemoveSavedHost(
+                                            forget_alias.clone(),
+                                        ),
+                                    ),
                                     cx,
                                 );
                                 this.status_note = None;
@@ -929,13 +964,15 @@ impl SettingsWindow {
                             ButtonStyle::Primary,
                             move |this, cx| {
                                 dispatch_multiplexer_command(
-                                    EditorCommand::MultiplexerConnect {
-                                        alias: alias.clone(),
-                                        url: url.clone(),
-                                        token: token.clone(),
-                                        fingerprint: fp.clone(),
-                                        save: true,
-                                    },
+                                    EditorCommand::Multiplexer(
+                                        crate::script::MultiplexerCmd::Connect {
+                                            alias: alias.clone(),
+                                            url: url.clone(),
+                                            token: token.clone(),
+                                            fingerprint: fp.clone(),
+                                            save: true,
+                                        },
+                                    ),
                                     cx,
                                 );
                                 this.status_note = Some(StatusNote::ConnectingHost(alias.clone()));
@@ -950,7 +987,11 @@ impl SettingsWindow {
                             ButtonStyle::Danger,
                             move |this, cx| {
                                 dispatch_multiplexer_command(
-                                    EditorCommand::MultiplexerRemoveSavedHost(forget_alias.clone()),
+                                    EditorCommand::Multiplexer(
+                                        crate::script::MultiplexerCmd::RemoveSavedHost(
+                                            forget_alias.clone(),
+                                        ),
+                                    ),
                                     cx,
                                 );
                                 this.status_note = None;

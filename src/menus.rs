@@ -781,7 +781,11 @@ pub fn register_menu_actions(
         dispatch_editor_command(cx, open_window, EditorCommand::ListMessages);
     });
     cx.on_action::<OpenLspLog>(move |_, cx| {
-        dispatch_editor_command(cx, open_window, EditorCommand::ListLspLog);
+        dispatch_editor_command(
+            cx,
+            open_window,
+            EditorCommand::Lsp(crate::script::LspCmd::ListLog),
+        );
     });
     cx.on_action::<OpenLicenses>(move |_, cx| {
         dispatch_scheme_command(cx, open_window, "licenses");

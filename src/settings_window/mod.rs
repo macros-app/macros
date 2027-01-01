@@ -1088,10 +1088,10 @@ impl SettingsWindow {
             }
             FieldId::MultiplexerHostname => {
                 dispatch_multiplexer_command(
-                    EditorCommand::MultiplexerSetConfigField {
+                    EditorCommand::Multiplexer(crate::script::MultiplexerCmd::SetConfigField {
                         key: "device-name".into(),
                         value,
-                    },
+                    }),
                     cx,
                 );
             }
@@ -1100,10 +1100,10 @@ impl SettingsWindow {
                     && port > 0
                 {
                     dispatch_multiplexer_command(
-                        EditorCommand::MultiplexerSetConfigField {
+                        EditorCommand::Multiplexer(crate::script::MultiplexerCmd::SetConfigField {
                             key: "local-port".into(),
                             value: port.to_string(),
-                        },
+                        }),
                         cx,
                     );
                     self.status_note = None;
@@ -1120,10 +1120,10 @@ impl SettingsWindow {
             }
             FieldId::MultiplexerAllowlist => {
                 dispatch_multiplexer_command(
-                    EditorCommand::MultiplexerSetConfigField {
+                    EditorCommand::Multiplexer(crate::script::MultiplexerCmd::SetConfigField {
                         key: "allowlist".into(),
                         value,
-                    },
+                    }),
                     cx,
                 );
             }
@@ -1134,19 +1134,19 @@ impl SettingsWindow {
                     value
                 };
                 dispatch_multiplexer_command(
-                    EditorCommand::MultiplexerSetConfigField {
+                    EditorCommand::Multiplexer(crate::script::MultiplexerCmd::SetConfigField {
                         key: "control-url".into(),
                         value: url,
-                    },
+                    }),
                     cx,
                 );
             }
             FieldId::MultiplexerExcludePatterns => {
                 dispatch_multiplexer_command(
-                    EditorCommand::MultiplexerSetConfigField {
+                    EditorCommand::Multiplexer(crate::script::MultiplexerCmd::SetConfigField {
                         key: "exclude-patterns".into(),
                         value,
-                    },
+                    }),
                     cx,
                 );
             }
@@ -1176,10 +1176,10 @@ impl SettingsWindow {
 
         if target.starts_with("macros+pair://") {
             dispatch_multiplexer_command(
-                EditorCommand::MultiplexerPair {
+                EditorCommand::Multiplexer(crate::script::MultiplexerCmd::Pair {
                     pair_uri: target,
                     alias: alias_opt,
-                },
+                }),
                 cx,
             );
             self.status_note = Some(StatusNote::Info("Pairing with remote host…".into()));
@@ -1188,13 +1188,13 @@ impl SettingsWindow {
                 .unwrap_or_else(|| crate::multiplexer::client::default_alias_for_url(&target));
             let note_alias = alias.clone();
             dispatch_multiplexer_command(
-                EditorCommand::MultiplexerConnect {
+                EditorCommand::Multiplexer(crate::script::MultiplexerCmd::Connect {
                     alias,
                     url: target,
                     token: None,
                     fingerprint: None,
                     save: true,
-                },
+                }),
                 cx,
             );
             self.status_note = Some(StatusNote::ConnectingHost(note_alias));

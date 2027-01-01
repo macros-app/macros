@@ -268,7 +268,7 @@ fn build_nullary() -> Vec<(&'static str, EditorCommand, &'static str)> {
         ),
         (
             "list-lsp-log",
-            ListLspLog,
+            Lsp(LspCmd::ListLog),
             "Switch to the LSP server log buffer.",
         ),
         (
@@ -549,87 +549,87 @@ fn build_nullary() -> Vec<(&'static str, EditorCommand, &'static str)> {
         ("quit", Quit, "Quit the Macros editor."),
         (
             "lsp-find-definition",
-            LspDefinition,
+            Lsp(LspCmd::Definition),
             "Jump to the LSP definition of the symbol at point.",
         ),
         (
             "lsp-find-declaration",
-            LspDeclaration,
+            Lsp(LspCmd::Declaration),
             "Jump to the LSP declaration of the symbol at point.",
         ),
         (
             "lsp-find-type-definition",
-            LspTypeDefinition,
+            Lsp(LspCmd::TypeDefinition),
             "Jump to the LSP type definition of the symbol at point.",
         ),
         (
             "lsp-find-implementation",
-            LspImplementation,
+            Lsp(LspCmd::Implementation),
             "Jump to the LSP implementation of the symbol at point.",
         ),
         (
             "lsp-find-references",
-            LspReferences,
+            Lsp(LspCmd::References),
             "List all LSP references to the symbol at point.",
         ),
         (
             "lsp-hover",
-            LspHover,
+            Lsp(LspCmd::Hover),
             "Show LSP hover documentation for the symbol at point.",
         ),
         (
             "lsp-signature-help",
-            LspSignatureHelp,
+            Lsp(LspCmd::SignatureHelp),
             "Show LSP function signature help at point.",
         ),
         (
             "lsp-document-symbols",
-            LspDocumentSymbols,
+            Lsp(LspCmd::DocumentSymbols),
             "Browse LSP symbols in the current buffer.",
         ),
         (
             "lsp-code-action",
-            LspCodeAction,
+            Lsp(LspCmd::CodeAction),
             "List and apply LSP code actions at point.",
         ),
         (
             "lsp-format-buffer",
-            LspFormatBuffer,
+            Lsp(LspCmd::FormatBuffer),
             "Format the active buffer using its language server.",
         ),
         (
             "lsp-restart",
-            LspRestart,
+            Lsp(LspCmd::Restart),
             "Restart the language server for the active buffer.",
         ),
         (
             "lsp-call-hierarchy-incoming",
-            LspCallHierarchyIncoming,
+            Lsp(LspCmd::CallHierarchyIncoming),
             "Show incoming LSP call hierarchy for the symbol at point.",
         ),
         (
             "lsp-call-hierarchy-outgoing",
-            LspCallHierarchyOutgoing,
+            Lsp(LspCmd::CallHierarchyOutgoing),
             "Show outgoing LSP call hierarchy for the symbol at point.",
         ),
         (
             "lsp-rename",
-            LspPrepareRename,
+            Lsp(LspCmd::PrepareRename),
             "Rename the symbol at point across the workspace via LSP.",
         ),
         (
             "lsp-code-lens",
-            LspCodeLens,
+            Lsp(LspCmd::CodeLens),
             "Run an LSP code lens command in the current buffer.",
         ),
         (
             "lsp-xref-visit",
-            LspXrefVisit,
+            Lsp(LspCmd::XrefVisit),
             "Visit the cross-reference entry on the current line.",
         ),
         (
             "lsp-apply-code-action",
-            LspApplyCodeAction,
+            Lsp(LspCmd::ApplyCodeAction),
             "Apply the selected LSP code action.",
         ),
         (
@@ -711,7 +711,7 @@ fn build_nullary() -> Vec<(&'static str, EditorCommand, &'static str)> {
         ),
         (
             "enable-lsp",
-            EnableLsp,
+            Lsp(LspCmd::Enable),
             "Start the configured language server for the active buffer.",
         ),
         (

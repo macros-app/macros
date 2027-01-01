@@ -19,6 +19,7 @@ use smoltcp::socket::tcp::{
     Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState,
 };
 use smoltcp::time::Instant as SmolInstant;
+#[cfg(any(test, feature = "test-support"))]
 use smoltcp::wire::IpEndpoint;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
 
@@ -991,6 +992,7 @@ pub fn extract_dst_ip(ip_pkt: &[u8]) -> Option<IpAddr> {
 
 /// Helper for tests: construct a `smoltcp` client-side IP stack that
 /// opens a TCP connection to `dst_ip:dst_port` over a `WgSession` + `DerpClient`!
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub struct TailnetTestClientStack {
     pub device: VirtualIpDevice,
@@ -1000,6 +1002,7 @@ pub struct TailnetTestClientStack {
     start: Instant,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl TailnetTestClientStack {
     pub fn new(local_v4: Ipv4Addr, dst_v4: Ipv4Addr, dst_port: u16) -> Self {
         let mut device = VirtualIpDevice::new();

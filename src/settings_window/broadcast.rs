@@ -435,13 +435,16 @@ pub(crate) fn dispatch_multiplexer_command(cmd: EditorCommand, cx: &mut App) {
         // No workspace window open: still allow config/token mutations directly.
         let state_dir = multiplexer_state_dir();
         match cmd {
-            EditorCommand::MultiplexerSetConfigField { key, value } => {
+            EditorCommand::Multiplexer(crate::script::MultiplexerCmd::SetConfigField {
+                key,
+                value,
+            }) => {
                 let mut cfg = load_multiplexer_config(&state_dir);
                 if cfg.apply_field(&key, &value).is_ok() {
                     let _ = save_multiplexer_config(&state_dir, &cfg);
                 }
             }
-            EditorCommand::MultiplexerHostRevokeToken(id) => {
+            EditorCommand::Multiplexer(crate::script::MultiplexerCmd::HostRevokeToken(id)) => {
                 let _ = crate::multiplexer::tokens::revoke_paired_token(&state_dir, &id);
             }
             _ => {}
@@ -481,7 +484,7 @@ pub(crate) fn open_multiplexer_dashboard_in_workspace(cx: &mut App) {
 pub(crate) fn open_lsp_log_in_workspace(cx: &mut App) {
     open_in_workspace(cx, |ws, cx| {
         ws.editor().update(cx, |ed, cx| {
-            ed.run_editor_command(EditorCommand::ListLspLog, cx)
+            ed.run_editor_command(EditorCommand::Lsp(crate::script::LspCmd::ListLog), cx)
         });
     });
 }

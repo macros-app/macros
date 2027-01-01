@@ -489,11 +489,11 @@ mod tests {
         assert!(err.is_none(), "enable error: {err:?}");
         assert!(cmds.iter().any(|c| matches!(
             c,
-            crate::script::EditorCommand::SetLsp(l, cmd, _) if l == "rust" && cmd == "rust-analyzer"
+            crate::script::EditorCommand::Lsp(crate::script::LspCmd::SetServer(l, cmd, _)) if l == "rust" && cmd == "rust-analyzer"
         )));
         assert!(cmds.iter().any(|c| matches!(
             c,
-            crate::script::EditorCommand::SetLspFormatOnSave(l, true) if l == "rust"
+            crate::script::EditorCommand::Lsp(crate::script::LspCmd::SetFormatOnSave(l, true)) if l == "rust"
         )));
 
         let off_cfg = SavedLspConfig {
@@ -504,11 +504,11 @@ mod tests {
         assert!(err.is_none(), "disable error: {err:?}");
         assert!(cmds.iter().any(|c| matches!(
             c,
-            crate::script::EditorCommand::SetLsp(l, cmd, _) if l == "rust" && cmd.is_empty()
+            crate::script::EditorCommand::Lsp(crate::script::LspCmd::SetServer(l, cmd, _)) if l == "rust" && cmd.is_empty()
         )));
         assert!(cmds.iter().any(|c| matches!(
             c,
-            crate::script::EditorCommand::SetLspFormatOnSave(l, false) if l == "rust"
+            crate::script::EditorCommand::Lsp(crate::script::LspCmd::SetFormatOnSave(l, false)) if l == "rust"
         )));
     }
 

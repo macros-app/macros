@@ -278,11 +278,11 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-host-start",
-        (transport: String) => EditorCommand::MultiplexerHostStart { transport }
+        (transport: String) => EditorCommand::Multiplexer(MultiplexerCmd::HostStart { transport })
     );
 
     // (multiplexer-host-stop): stop hosting this session and close all remote client connections.
-    register_cmd!(reg, queue, "multiplexer-host-stop", () => EditorCommand::MultiplexerHostStop);
+    register_cmd!(reg, queue, "multiplexer-host-stop", () => EditorCommand::Multiplexer(MultiplexerCmd::HostStop));
 
     // (multiplexer-host-create-pairing): generate a 5-minute single-use pairing code and
     // render a crisp inline PNG QR code for `*multiplexer*`.
@@ -290,7 +290,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-host-create-pairing",
-        () => EditorCommand::MultiplexerHostCreatePairing
+        () => EditorCommand::Multiplexer(MultiplexerCmd::HostCreatePairing)
     );
 
     // (multiplexer-host-revoke-pairing): immediately revoke any active pairing code and
@@ -299,7 +299,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-host-revoke-pairing",
-        () => EditorCommand::MultiplexerHostRevokePairing
+        () => EditorCommand::Multiplexer(MultiplexerCmd::HostRevokePairing)
     );
 
     // (multiplexer-host-revoke-token id): revoke a persisted paired device token by id
@@ -308,7 +308,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-host-revoke-token",
-        (id: String) => EditorCommand::MultiplexerHostRevokeToken(id)
+        (id: String) => EditorCommand::Multiplexer(MultiplexerCmd::HostRevokeToken(id))
     );
 
     // (multiplexer-host-kick-client id): disconnect a connected remote client by id.
@@ -316,7 +316,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-host-kick-client",
-        (NonNeg64(id): NonNeg64) => EditorCommand::MultiplexerHostKickClient(id)
+        (NonNeg64(id): NonNeg64) => EditorCommand::Multiplexer(MultiplexerCmd::HostKickClient(id))
     );
 
     // (multiplexer-host-set-auth-policy policy): set and persist the host auth policy
@@ -325,7 +325,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-host-set-auth-policy",
-        (policy: String) => EditorCommand::MultiplexerHostSetAuthPolicy(policy)
+        (policy: String) => EditorCommand::Multiplexer(MultiplexerCmd::HostSetAuthPolicy(policy))
     );
 
     // (multiplexer-host-set-allowlist csv): set and persist the comma-separated Tailnet
@@ -334,7 +334,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-host-set-allowlist",
-        (csv: String) => EditorCommand::MultiplexerHostSetAllowlist(csv)
+        (csv: String) => EditorCommand::Multiplexer(MultiplexerCmd::HostSetAllowlist(csv))
     );
 
     // (multiplexer-host-set-buffer-shared name shared?): explicitly share or hide buffer `name`.
@@ -342,7 +342,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-host-set-buffer-shared",
-        (name: String, shared: bool) => EditorCommand::MultiplexerHostSetBufferShared { name, shared }
+        (name: String, shared: bool) => EditorCommand::Multiplexer(MultiplexerCmd::HostSetBufferShared { name, shared })
     );
 
     // (multiplexer-connect alias url token fingerprint): connect to a remote Macros multiplexer
@@ -352,13 +352,13 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         queue,
         "multiplexer-connect",
         (alias: String, url: String, token: SchemeValue, fingerprint: SchemeValue) => {
-            EditorCommand::MultiplexerConnect {
+            EditorCommand::Multiplexer(MultiplexerCmd::Connect {
                 alias,
                 url,
                 token: opt_str(&token),
                 fingerprint: opt_str(&fingerprint),
                 save: true,
-            }
+            })
         }
     );
 
@@ -368,10 +368,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-pair",
-        (pair_uri: String, alias: SchemeValue) => EditorCommand::MultiplexerPair {
+        (pair_uri: String, alias: SchemeValue) => EditorCommand::Multiplexer(MultiplexerCmd::Pair {
             pair_uri,
             alias: opt_str(&alias),
-        }
+        })
     );
 
     // (multiplexer-disconnect alias): disconnect from remote host `alias`.
@@ -379,7 +379,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-disconnect",
-        (alias: String) => EditorCommand::MultiplexerDisconnect(alias)
+        (alias: String) => EditorCommand::Multiplexer(MultiplexerCmd::Disconnect(alias))
     );
 
     // (multiplexer-remove-saved-host alias): forget a saved host entry from `hosts.json`.
@@ -387,7 +387,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-remove-saved-host",
-        (alias: String) => EditorCommand::MultiplexerRemoveSavedHost(alias)
+        (alias: String) => EditorCommand::Multiplexer(MultiplexerCmd::RemoveSavedHost(alias))
     );
 
     // (multiplexer-focused-host) → active remote-focused host alias, or `""` in hybrid mode.
@@ -423,7 +423,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-focus-host",
-        (alias: String) => EditorCommand::MultiplexerFocusHost(alias)
+        (alias: String) => EditorCommand::Multiplexer(MultiplexerCmd::FocusHost(alias))
     );
 
     // (multiplexer-open-remote-file alias path): ask remote host `alias` to open `path`
@@ -432,7 +432,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-open-remote-file",
-        (alias: String, path: String) => EditorCommand::MultiplexerOpenRemoteFile { alias, path }
+        (alias: String, path: String) => EditorCommand::Multiplexer(MultiplexerCmd::OpenRemoteFile { alias, path })
     );
 
     // (multiplexer-spawn-terminal alias directory): ask remote host `alias` to spawn
@@ -442,10 +442,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-spawn-terminal",
-        (alias: String, directory: String) => EditorCommand::MultiplexerSpawnTerminal {
+        (alias: String, directory: String) => EditorCommand::Multiplexer(MultiplexerCmd::SpawnTerminal {
             alias,
             directory,
-        }
+        })
     );
 
     // (multiplexer-open-magit alias directory): ask remote host `alias` to open
@@ -456,10 +456,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-open-magit",
-        (alias: String, directory: String) => EditorCommand::MultiplexerOpenMagit {
+        (alias: String, directory: String) => EditorCommand::Multiplexer(MultiplexerCmd::OpenMagit {
             alias,
             directory,
-        }
+        })
     );
 
     // (multiplexer-open-remote-buffer alias remote-name): open or switch to remote buffer
@@ -468,10 +468,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-open-remote-buffer",
-        (alias: String, remote_name: String) => EditorCommand::MultiplexerOpenRemoteBuffer {
+        (alias: String, remote_name: String) => EditorCommand::Multiplexer(MultiplexerCmd::OpenRemoteBuffer {
             alias,
             remote_name,
-        }
+        })
     );
 
     // (multiplexer-prompt-answer value): reply to a host-initiated remote prompt (`#f` cancels; `""` submits empty).
@@ -479,7 +479,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-prompt-answer",
-        (val: SchemeValue) => EditorCommand::MultiplexerPromptAnswer(prompt_opt_str(&val))
+        (val: SchemeValue) => EditorCommand::Multiplexer(MultiplexerCmd::PromptAnswer(prompt_opt_str(&val)))
     );
 
     // (multiplexer-set-config key value): update one field in `<state_dir>/multiplexer/config.json`.
@@ -487,6 +487,6 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-set-config",
-        (key: String, value: String) => EditorCommand::MultiplexerSetConfigField { key, value }
+        (key: String, value: String) => EditorCommand::Multiplexer(MultiplexerCmd::SetConfigField { key, value })
     );
 }

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use gpui::{Context, SharedString, px};
 
 use crate::mode::{Mode, ModeDef, ModeStack};
-use crate::script::EditorCommand;
+use crate::script::{AnvilCmd, EditorCommand, LspCmd, MultiplexerCmd};
 use crate::theme::Theme;
 use highlights::highlight::Highlighter;
 
@@ -73,11 +73,25 @@ impl Editor {
         Self::cmd_extras,
         Self::cmd_misc,
         Self::cmd_session,
-        Self::cmd_multiplexer,
     ];
 
     /// Route a command to the first of [`Self::COMMAND_HANDLERS`] that owns it.
     fn dispatch_command(&mut self, mut command: EditorCommand, cx: &mut Context<Self>) {
+        match command {
+            EditorCommand::Lsp(cmd) => {
+                self.cmd_lsp_sub(cmd, cx);
+                return;
+            }
+            EditorCommand::Anvil(cmd) => {
+                self.cmd_anvil(cmd, cx);
+                return;
+            }
+            EditorCommand::Multiplexer(cmd) => {
+                self.cmd_multiplexer(cmd, cx);
+                return;
+            }
+            other => command = other,
+        }
         for handler in Self::COMMAND_HANDLERS {
             match handler(self, command, cx) {
                 Ok(()) => return,
@@ -887,14 +901,11 @@ impl Editor {
     }
 
     /// Language server, xref, and tree-sitter requests.
-    fn cmd_lsp(
-        &mut self,
-        command: EditorCommand,
-        cx: &mut Context<Self>,
-    ) -> Result<(), EditorCommand> {
-        use EditorCommand::*;
+    /// Language-server protocol sub-commands (compile-time exhaustive).
+    fn cmd_lsp_sub(&mut self, command: LspCmd, cx: &mut Context<Self>) {
+        use LspCmd::*;
         match command {
-            SetLsp(language, command, env) => {
+            SetServer(language, command, env) => {
                 if self.evaluating_user_config
                     && cx.has_global::<crate::gui_settings::GuiSettingsState>()
                 {
@@ -911,57 +922,52 @@ impl Editor {
                         .insert(language, super::lsp_methods::LspCommand { command, env });
                 }
             }
-            SetLanguageId(ext, language_id) => {
-                self.language_ids.insert(ext, language_id);
-            }
-            LspDefinition => self.lsp_goto("textDocument/definition", "definition", cx),
-            LspDeclaration => self.lsp_goto("textDocument/declaration", "declaration", cx),
-            LspTypeDefinition => {
-                self.lsp_goto("textDocument/typeDefinition", "type definition", cx)
-            }
-            LspImplementation => self.lsp_goto("textDocument/implementation", "implementation", cx),
-            LspReferences => self.lsp_references(cx),
-            LspHover => self.lsp_hover(cx),
-            LspSignatureHelp => self.lsp_signature_help(cx),
-            LspDocumentSymbols => self.lsp_document_symbols(cx),
-            LspCodeAction => self.lsp_code_action(cx),
-            LspFormatBuffer => self.lsp_format(cx),
-            LspRestart => self.lsp_restart(cx),
-            LspCallHierarchyIncoming => {
+            Enable => self.maybe_start_lsp(cx),
+            ListLog => self.open_log_buffer("*lsp-log*", |e| &e.lsp_log, cx),
+            Definition => self.lsp_goto("textDocument/definition", "definition", cx),
+            Declaration => self.lsp_goto("textDocument/declaration", "declaration", cx),
+            TypeDefinition => self.lsp_goto("textDocument/typeDefinition", "type definition", cx),
+            Implementation => self.lsp_goto("textDocument/implementation", "implementation", cx),
+            References => self.lsp_references(cx),
+            Hover => self.lsp_hover(cx),
+            SignatureHelp => self.lsp_signature_help(cx),
+            DocumentSymbols => self.lsp_document_symbols(cx),
+            CodeAction => self.lsp_code_action(cx),
+            FormatBuffer => self.lsp_format(cx),
+            Restart => self.lsp_restart(cx),
+            CallHierarchyIncoming => {
                 self.lsp_call_hierarchy(crate::lsp::CallDirection::Incoming, cx)
             }
-            LspCallHierarchyOutgoing => {
+            CallHierarchyOutgoing => {
                 self.lsp_call_hierarchy(crate::lsp::CallDirection::Outgoing, cx)
             }
-            LspPrepareRename => self.lsp_prepare_rename(cx),
-            LspCodeLens => self.lsp_code_lens(cx),
-            LspXrefVisit => self.lsp_xref_visit(cx),
-            LspApplyCodeAction => self.lsp_apply_code_action(cx),
-            LspRename(name) => self.lsp_rename(name, cx),
-            LspWorkspaceSymbol(query) => self.lsp_workspace_symbol(query, cx),
-            LspRequest {
+            PrepareRename => self.lsp_prepare_rename(cx),
+            CodeLens => self.lsp_code_lens(cx),
+            XrefVisit => self.lsp_xref_visit(cx),
+            ApplyCodeAction => self.lsp_apply_code_action(cx),
+            Rename(name) => self.lsp_rename(name, cx),
+            WorkspaceSymbol(query) => self.lsp_workspace_symbol(query, cx),
+            Request {
                 method,
                 kind,
                 params,
                 callback,
             } => self.lsp_script_request(method, kind, params, callback, cx),
-            LspGoto {
+            Goto {
                 uri,
                 line,
                 character,
             } => self.goto_file_position(uri, line, character, cx),
-            LspApplyWorkspaceEdit(json) => self.lsp_apply_workspace_edit_json(json, cx),
-            LspApplyTextEdits(json) => self.lsp_apply_text_edits_json(json, cx),
-            XrefPushMarker => self.xref_push_marker(),
-            XrefPopMarker => self.xref_pop_marker(cx),
-            SetLspFormatOnSave(lang, on) => {
+            ApplyWorkspaceEdit(json) => self.lsp_apply_workspace_edit_json(json, cx),
+            ApplyTextEdits(json) => self.lsp_apply_text_edits_json(json, cx),
+            SetFormatOnSave(lang, on) => {
                 if on {
                     self.lsp_format_on_save.insert(lang);
                 } else {
                     self.lsp_format_on_save.remove(&lang);
                 }
             }
-            SetLspInitOptions(lang, json_str) => {
+            SetInitOptions(lang, json_str) => {
                 let trimmed = json_str.trim();
                 if trimmed.is_empty() {
                     self.lsp_init_options.remove(&lang);
@@ -979,7 +985,7 @@ impl Editor {
                     }
                 }
             }
-            SetLspSettings(lang, json_str) => {
+            SetSettings(lang, json_str) => {
                 let trimmed = json_str.trim();
                 if trimmed.is_empty() {
                     self.lsp_settings.remove(&lang);
@@ -999,11 +1005,26 @@ impl Editor {
                     }
                 }
             }
-            LspSemanticTokens(callback) => self.lsp_semantic_tokens(callback, cx),
-            LspSemanticTokensRange(callback) => self.lsp_semantic_tokens_range(callback, cx),
-            LspSemanticTokensDelta(callback) => self.lsp_semantic_tokens_delta(callback, cx),
+            SemanticTokens(callback) => self.lsp_semantic_tokens(callback, cx),
+            SemanticTokensRange(callback) => self.lsp_semantic_tokens_range(callback, cx),
+            SemanticTokensDelta(callback) => self.lsp_semantic_tokens_delta(callback, cx),
+        }
+    }
+
+    /// Language-id, xref jump ring, and tree-sitter queries.
+    fn cmd_lsp(
+        &mut self,
+        command: EditorCommand,
+        cx: &mut Context<Self>,
+    ) -> Result<(), EditorCommand> {
+        use EditorCommand::*;
+        match command {
+            SetLanguageId(ext, language_id) => {
+                self.language_ids.insert(ext, language_id);
+            }
+            XrefPushMarker => self.xref_push_marker(),
+            XrefPopMarker => self.xref_pop_marker(cx),
             TreeSitterQuery { query, callback } => self.tree_sitter_query(query, callback),
-            EnableLsp => self.maybe_start_lsp(cx),
             other => return Err(other),
         }
         Ok(())
@@ -1405,86 +1426,6 @@ impl Editor {
             } => self.ws_connect(id, url, on_message, on_close, cx),
             WsSend { id, text } => self.ws_send(id, &text),
             WsClose { id } => self.ws_close(id),
-            AnvilEval { source, on_result } => self.anvil.eval(&source, &on_result),
-            AnvilInterrupt => self.anvil.interrupt(),
-            AnvilReplOpen => self.anvil_repl_open(cx),
-            AnvilSendInput => self.anvil_send_input(cx),
-            AnvilHistory(older) => self.anvil_history(older, cx),
-            AnvilReset => self.anvil.reset(),
-            AnvilEvalDefun => {
-                let text = self.active.buffer.full_text();
-                match top_level_form_at(&text, self.point()) {
-                    Some(r) => self.anvil.eval(text[r].trim(), "anvil-on-result-echo"),
-                    None => self.echo("anvil: no top-level form at point", cx),
-                }
-            }
-            AnvilTestFile => match self.active.path.clone() {
-                Some(path) => {
-                    // A clean slate, so the run can't pass on leftover state.
-                    self.anvil.reset();
-                    self.anvil_repl_open(cx);
-                    self.anvil_repl_render(
-                        &format!(";; --- {} in a fresh image ---\n", path.display()),
-                        cx,
-                    );
-                    let form = format!(
-                        "(load {})",
-                        crate::script::steel_quote(&path.to_string_lossy())
-                    );
-                    self.anvil.eval(&form, anvil_repl::ANVIL_REPL_CALLBACK);
-                }
-                None => self.echo("anvil: buffer is not visiting a file", cx),
-            },
-            AnvilLoadFile => match &self.active.path {
-                Some(path) => {
-                    // `{:?}` renders a quoted, escaped Scheme string literal.
-                    let form = format!(
-                        "(load {})",
-                        crate::script::steel_quote(&path.to_string_lossy())
-                    );
-                    self.anvil.eval(&form, "anvil-on-result-echo");
-                }
-                None => self.echo("anvil: buffer is not visiting a file", cx),
-            },
-            AnvilDoc => {
-                let text = self.active.buffer.full_text();
-                match symbol_at(&text, self.point()) {
-                    Some(sym) => self
-                        .anvil
-                        .query(crate::anvil::AnvilQuery::Doc(sym), "anvil-on-describe"),
-                    None => self.echo("anvil: no symbol at point", cx),
-                }
-            }
-            AnvilMacroexpand => {
-                let text = self.active.buffer.full_text();
-                let form = match self.region() {
-                    Some(r) => text.get(r).map(str::to_string),
-                    None => top_level_form_at(&text, self.point()).map(|r| text[r].to_string()),
-                };
-                match form.filter(|f| !f.trim().is_empty()) {
-                    Some(form) => self.anvil.query(
-                        crate::anvil::AnvilQuery::Macroexpand(form),
-                        "anvil-on-describe",
-                    ),
-                    None => self.echo("anvil: no form to expand", cx),
-                }
-            }
-            AnvilApropos(pattern) => self.anvil.query(
-                crate::anvil::AnvilQuery::Apropos(pattern),
-                "anvil-on-describe",
-            ),
-            AnvilSignature => {
-                let text = self.active.buffer.full_text();
-                match symbol_at(&text, self.point()) {
-                    Some(sym) => self
-                        .anvil
-                        .query(crate::anvil::AnvilQuery::Signature(sym), "anvil-on-eldoc"),
-                    // No symbol under point: clear any stale eldoc. The auto
-                    // refresh (post-command-hook) calls this on every cursor-line
-                    // move, so silence — not "no symbol" — is the right response.
-                    None => self.echo("", cx),
-                }
-            }
             MakeTerminal(args) => self.make_terminal(*args, cx),
             TerminalPrevPrompt => self.terminal_prev_prompt(cx),
             TerminalNextPrompt => self.terminal_next_prompt(cx),
@@ -1544,7 +1485,6 @@ impl Editor {
                 self.open_minibuffer("M-x ", MinibufferPurpose::ExecuteCommand, "", cx);
             }
             ListMessages => self.open_log_buffer("*Messages*", |e| &e.messages, cx),
-            ListLspLog => self.open_log_buffer("*lsp-log*", |e| &e.lsp_log, cx),
             CheckForUpdates => self.check_for_updates(cx),
             InstallGrammar(args) => {
                 // Empty strings are the Scheme wrapper's "use the default" sentinel.
@@ -1807,10 +1747,6 @@ impl Editor {
                     None => self.echo("No top-level form at point", cx),
                 }
             }
-            AnvilEvalLastSexp => match self.region_or_last_sexp() {
-                Some(source) => self.anvil.eval(&source, "anvil-on-result-echo"),
-                None => self.echo("anvil: nothing to evaluate", cx),
-            },
             Message(text) => self.echo(text, cx),
             DefineKey(mode, sequence, command) => {
                 self.keymap.define(mode, sequence, format!("({command})"));
@@ -1965,12 +1901,98 @@ impl Editor {
         Ok(())
     }
 
-    /// Buffer Multiplexer host + client commands (`scheme/multiplexer.scm`).
-    fn cmd_multiplexer(
-        &mut self,
-        command: EditorCommand,
-        cx: &mut Context<Self>,
-    ) -> Result<(), EditorCommand> {
+    /// ANVIL REPL sub-commands (compile-time exhaustive).
+    fn cmd_anvil(&mut self, command: AnvilCmd, cx: &mut Context<Self>) {
+        use AnvilCmd::*;
+        match command {
+            Eval { source, on_result } => self.anvil.eval(&source, &on_result),
+            Interrupt => self.anvil.interrupt(),
+            ReplOpen => self.anvil_repl_open(cx),
+            SendInput => self.anvil_send_input(cx),
+            History(older) => self.anvil_history(older, cx),
+            Reset => self.anvil.reset(),
+            EvalLastSexp => match self.region_or_last_sexp() {
+                Some(source) => self.anvil.eval(&source, "anvil-on-result-echo"),
+                None => self.echo("anvil: nothing to evaluate", cx),
+            },
+            EvalDefun => {
+                let text = self.active.buffer.full_text();
+                match top_level_form_at(&text, self.point()) {
+                    Some(r) => self.anvil.eval(text[r].trim(), "anvil-on-result-echo"),
+                    None => self.echo("anvil: no top-level form at point", cx),
+                }
+            }
+            TestFile => match self.active.path.clone() {
+                Some(path) => {
+                    // A clean slate, so the run can't pass on leftover state.
+                    self.anvil.reset();
+                    self.anvil_repl_open(cx);
+                    self.anvil_repl_render(
+                        &format!(";; --- {} in a fresh image ---\n", path.display()),
+                        cx,
+                    );
+                    let form = format!(
+                        "(load {})",
+                        crate::script::steel_quote(&path.to_string_lossy())
+                    );
+                    self.anvil.eval(&form, anvil_repl::ANVIL_REPL_CALLBACK);
+                }
+                None => self.echo("anvil: buffer is not visiting a file", cx),
+            },
+            LoadFile => match &self.active.path {
+                Some(path) => {
+                    let form = format!(
+                        "(load {})",
+                        crate::script::steel_quote(&path.to_string_lossy())
+                    );
+                    self.anvil.eval(&form, "anvil-on-result-echo");
+                }
+                None => self.echo("anvil: buffer is not visiting a file", cx),
+            },
+            Doc => {
+                let text = self.active.buffer.full_text();
+                match symbol_at(&text, self.point()) {
+                    Some(sym) => self
+                        .anvil
+                        .query(crate::anvil::AnvilQuery::Doc(sym), "anvil-on-describe"),
+                    None => self.echo("anvil: no symbol at point", cx),
+                }
+            }
+            Macroexpand => {
+                let text = self.active.buffer.full_text();
+                let form = match self.region() {
+                    Some(r) => text.get(r).map(str::to_string),
+                    None => top_level_form_at(&text, self.point()).map(|r| text[r].to_string()),
+                };
+                match form.filter(|f| !f.trim().is_empty()) {
+                    Some(form) => self.anvil.query(
+                        crate::anvil::AnvilQuery::Macroexpand(form),
+                        "anvil-on-describe",
+                    ),
+                    None => self.echo("anvil: no form to expand", cx),
+                }
+            }
+            Apropos(pattern) => self.anvil.query(
+                crate::anvil::AnvilQuery::Apropos(pattern),
+                "anvil-on-describe",
+            ),
+            Signature => {
+                let text = self.active.buffer.full_text();
+                match symbol_at(&text, self.point()) {
+                    Some(sym) => self
+                        .anvil
+                        .query(crate::anvil::AnvilQuery::Signature(sym), "anvil-on-eldoc"),
+                    // No symbol under point: clear any stale eldoc. The auto
+                    // refresh (post-command-hook) calls this on every cursor-line
+                    // move, so silence — not "no symbol" — is the right response.
+                    None => self.echo("", cx),
+                }
+            }
+        }
+    }
+
+    /// Buffer Multiplexer host + client commands (`scheme/multiplexer.scm`, compile-time exhaustive).
+    fn cmd_multiplexer(&mut self, command: MultiplexerCmd, cx: &mut Context<Self>) {
         use crate::multiplexer::config::{
             AuthPolicyKind, SavedMultiplexerConfig, TransportMode, load_config, remove_host,
             save_config,
@@ -1978,7 +2000,7 @@ impl Editor {
         use crate::multiplexer::transport::AuthPolicy;
         use crate::multiplexer::transport::local_https::LocalHttpsTransport;
         use crate::multiplexer::{AccessLevel, multiplexer_state_dir, random_hex};
-        use EditorCommand::*;
+        use MultiplexerCmd::*;
 
         fn parse_allowlist_entries(allowlist: &[String]) -> Vec<(String, AccessLevel)> {
             allowlist
@@ -2097,7 +2119,7 @@ impl Editor {
 
         let state_dir = multiplexer_state_dir();
         match command {
-            MultiplexerHostStart { transport } => {
+            HostStart { transport } => {
                 let mut cfg = self.effective_multiplexer_config(cx);
                 let requested = if !transport.trim().is_empty() {
                     TransportMode::parse(&transport)
@@ -2116,7 +2138,7 @@ impl Editor {
                         ),
                         cx,
                     );
-                    return Ok(());
+                    return;
                 }
                 cfg.transport = requested;
                 // Persist only the selected transport mode onto disk config so
@@ -2134,7 +2156,7 @@ impl Editor {
                     Ok(p) => p,
                     Err(e) => {
                         self.echo(format!("multiplexer: failed to initialize auth: {e}"), cx);
-                        return Ok(());
+                        return;
                     }
                 };
 
@@ -2264,11 +2286,11 @@ impl Editor {
                     }
                 }
             }
-            MultiplexerHostStop => {
+            HostStop => {
                 self.stop_multiplexer_host("stopped by user", cx);
                 self.echo("multiplexer: host stopped", cx);
             }
-            MultiplexerHostCreatePairing => {
+            HostCreatePairing => {
                 match self.multiplexer_host_create_pairing(AccessLevel::Owner, cx) {
                     Ok((p, _qr)) => {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(p.uri.clone()));
@@ -2286,11 +2308,11 @@ impl Editor {
                     }
                 }
             }
-            MultiplexerHostRevokePairing => {
+            HostRevokePairing => {
                 self.multiplexer_host_revoke_pairing(cx);
                 self.echo("multiplexer: pairing code revoked", cx);
             }
-            MultiplexerHostRevokeToken(token_id) => {
+            HostRevokeToken(token_id) => {
                 let (removed, kicked) = if let Some(host) = &self.multiplexer_host {
                     let removed = host.server.paired_tokens().revoke(&token_id);
                     let kicked = host.hub.kick_by_token_id(&token_id);
@@ -2319,14 +2341,14 @@ impl Editor {
                 }
                 self.multiplexer_ui_changed(cx);
             }
-            MultiplexerHostKickClient(client_id) => {
+            HostKickClient(client_id) => {
                 if let Some(host) = &self.multiplexer_host {
                     host.hub.kick(client_id);
                     self.echo(format!("multiplexer: kicked client #{client_id}"), cx);
                     self.multiplexer_ui_changed(cx);
                 }
             }
-            MultiplexerHostSetAuthPolicy(policy) => {
+            HostSetAuthPolicy(policy) => {
                 let mut cfg = load_config(&state_dir);
                 cfg.auth_policy = AuthPolicyKind::parse(&policy);
                 let _ = save_config(&state_dir, &cfg);
@@ -2334,7 +2356,7 @@ impl Editor {
                 self.echo(format!("multiplexer: auth policy set to {policy}"), cx);
                 self.multiplexer_ui_changed(cx);
             }
-            MultiplexerHostSetAllowlist(csv) => {
+            HostSetAllowlist(csv) => {
                 let mut cfg = load_config(&state_dir);
                 cfg.allowlist = parse_allowlist_csv(&csv);
                 let _ = save_config(&state_dir, &cfg);
@@ -2342,7 +2364,7 @@ impl Editor {
                 self.echo(format!("multiplexer: allowlist updated ({csv})"), cx);
                 self.multiplexer_ui_changed(cx);
             }
-            MultiplexerHostSetBufferShared { name, shared } => {
+            HostSetBufferShared { name, shared } => {
                 if let Some(id) = self.doc_by_name(&name).map(|d| d.id) {
                     if self.multiplexer_host_set_buffer_shared(id, shared, cx) {
                         let verb = if shared { "shared" } else { "hidden" };
@@ -2354,7 +2376,7 @@ impl Editor {
                     self.echo(format!("multiplexer: buffer '{name}' not found"), cx);
                 }
             }
-            MultiplexerConnect {
+            Connect {
                 alias,
                 url,
                 token,
@@ -2363,46 +2385,46 @@ impl Editor {
             } => {
                 self.multiplexer_connect(alias, url, token, fingerprint, save, cx);
             }
-            MultiplexerPair { pair_uri, alias } => {
+            Pair { pair_uri, alias } => {
                 self.multiplexer_pair_and_connect(pair_uri, alias, cx);
             }
-            MultiplexerDisconnect(alias) => {
+            Disconnect(alias) => {
                 self.multiplexer_disconnect(&alias, cx);
             }
-            MultiplexerRemoveSavedHost(alias) => {
+            RemoveSavedHost(alias) => {
                 let _ = remove_host(&state_dir, &alias);
                 self.echo(format!("multiplexer: removed saved host '{alias}'"), cx);
                 self.multiplexer_ui_changed(cx);
             }
-            MultiplexerOpenRemoteBuffer { alias, remote_name } => {
+            OpenRemoteBuffer { alias, remote_name } => {
                 self.multiplexer_open_remote_buffer(&alias, &remote_name, cx);
             }
-            MultiplexerOpenRemoteFile { alias, path } => {
+            OpenRemoteFile { alias, path } => {
                 self.multiplexer_open_remote_file(&alias, &path, cx);
             }
-            MultiplexerSpawnTerminal { alias, directory } => {
+            SpawnTerminal { alias, directory } => {
                 let dir = (!directory.trim().is_empty()).then_some(directory);
                 self.multiplexer_spawn_remote_terminal(&alias, dir, cx);
             }
-            MultiplexerOpenMagit { alias, directory } => {
+            OpenMagit { alias, directory } => {
                 let dir = (!directory.trim().is_empty()).then_some(directory);
                 self.multiplexer_open_remote_magit(&alias, dir, cx);
             }
-            MultiplexerFocusHost(alias) => {
+            FocusHost(alias) => {
                 let target = alias.trim();
                 self.multiplexer_set_focused_host(
                     (!target.is_empty()).then(|| target.to_string()),
                     cx,
                 );
             }
-            MultiplexerPromptAnswer(val) => {
+            PromptAnswer(val) => {
                 self.multiplexer_client_submit_prompt_response(val, cx);
             }
-            MultiplexerSetConfigField { key, value } => {
+            SetConfigField { key, value } => {
                 let mut cfg = load_config(&state_dir);
                 if let Err(msg) = cfg.apply_field(&key, &value) {
                     self.echo(msg, cx);
-                    return Ok(());
+                    return;
                 }
                 match key.as_str() {
                     "auth-policy" | "allowlist" => apply_live_policy(self, &cfg),
@@ -2420,9 +2442,7 @@ impl Editor {
                 let _ = save_config(&state_dir, &cfg);
                 self.multiplexer_ui_changed(cx);
             }
-            other => return Err(other),
         }
-        Ok(())
     }
 }
 

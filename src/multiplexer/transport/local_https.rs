@@ -178,7 +178,10 @@ fn parse_persisted_identity(cert_pem: &str, key_pem: &str) -> Result<SelfSignedI
         .first()
         .cloned()
         .ok_or_else(|| "empty certificate chain".to_string())?;
-    let key_bytes = decode_pem_block(key_pem, "PRIVATE KEY")?;
+    let key_bytes = ::tailnet::acme::pem_blocks(key_pem, "PRIVATE KEY")
+        .into_iter()
+        .next()
+        .ok_or_else(|| "missing -----BEGIN PRIVATE KEY-----".to_string())?;
     let key_der =
         PrivateKeyDer::try_from(key_bytes).map_err(|e| format!("parse private key DER: {e}"))?;
     let fingerprint_sha256 = crate::util::hex_encode(Sha256::digest(cert_der.as_ref()));
@@ -187,22 +190,6 @@ fn parse_persisted_identity(cert_pem: &str, key_pem: &str) -> Result<SelfSignedI
         key_der,
         fingerprint_sha256,
     })
-}
-
-fn decode_pem_block(pem: &str, label: &str) -> Result<Vec<u8>, String> {
-    use base64::Engine as _;
-    let begin = format!("-----BEGIN {label}-----");
-    let end = format!("-----END {label}-----");
-    let start = pem.find(&begin).ok_or_else(|| format!("missing {begin}"))? + begin.len();
-    let rest = &pem[start..];
-    let stop = rest.find(&end).ok_or_else(|| format!("missing {end}"))?;
-    let body: String = rest[..stop]
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(body)
-        .map_err(|e| format!("base64 decode PEM {label}: {e}"))
 }
 
 /// A local TCP + `rustls` HTTPS listener implementing [`MultiplexerTransport`].

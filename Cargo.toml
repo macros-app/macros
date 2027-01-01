@@ -233,6 +233,7 @@ gpui-platform = { version = "0.3.0", package = "gpui_ce_platform", features = [
     "test-support",
 ] }
 # Mock control-plane / DERP / smoltcp client stack for offline tailnet integration tests.
+tailnet = { version = "0.1", path = "crates/tailnet", features = ["test-support"] }
 bytes = "1"
 h2 = "0.4"
 http = "1"

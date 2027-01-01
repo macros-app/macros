@@ -423,7 +423,7 @@ fn terminal_magit_repo_detection_for_local_terminal_and_files() {
     assert!(
         res.commands.iter().any(|c| matches!(
             c,
-            EditorCommand::MultiplexerOpenMagit { alias, .. } if alias == "box"
+            EditorCommand::Multiplexer(MultiplexerCmd::OpenMagit { alias, .. }) if alias == "box"
         )),
         "expected MultiplexerOpenMagit for remote terminal, got {:?}",
         res.commands

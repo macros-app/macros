@@ -26,7 +26,7 @@ fn evil_bind_command_by_identity() {
     let cmds = engine.eval(&format!("({bound_expr})")).unwrap().commands;
     assert!(
         cmds.iter()
-            .any(|c| matches!(c, EditorCommand::LspReferences)),
+            .any(|c| matches!(c, EditorCommand::Lsp(LspCmd::References))),
         "identity binding should dispatch LspReferences: {cmds:?}"
     );
 

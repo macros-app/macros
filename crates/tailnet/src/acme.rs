@@ -76,7 +76,8 @@ pub fn certified_key_from_pem(cert_pem: &str, key_pem: &str) -> Result<Arc<Certi
     Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
 }
 
-fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
+/// Extract all DER-decoded blocks matching `-----BEGIN <label>-----` ... `-----END <label>-----`.
+pub fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
     use base64::engine::general_purpose::STANDARD as B64;
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");

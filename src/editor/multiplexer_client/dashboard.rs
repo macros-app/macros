@@ -117,9 +117,11 @@ impl Editor {
         let cfg = self.effective_multiplexer_config(cx);
         if cfg.auto_start && self.multiplexer_host.is_none() {
             self.run_editor_command(
-                crate::script::EditorCommand::MultiplexerHostStart {
-                    transport: String::new(),
-                },
+                crate::script::EditorCommand::Multiplexer(
+                    crate::script::MultiplexerCmd::HostStart {
+                        transport: String::new(),
+                    },
+                ),
                 cx,
             );
         }

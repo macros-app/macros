@@ -269,8 +269,6 @@ pub enum EditorCommand {
     ExecuteExtendedCommand,
     /// Show the echo-area scrollback (`*Messages*`).
     ListMessages,
-    /// Show captured language-server stderr (`*lsp-log*`).
-    ListLspLog,
     /// Force an update check against macros.dev and install a newer release if
     /// the user confirms (Emacs-style, echo-area driven). See `src/update.rs`.
     CheckForUpdates,
@@ -498,72 +496,12 @@ pub enum EditorCommand {
     /// Kill the active buffer and close its window (Emacs `kill-buffer-and-window`).
     KillBufferAndWindow,
     Quit,
-    // LSP navigation / editing
-    LspDefinition,
-    LspDeclaration,
-    LspTypeDefinition,
-    LspImplementation,
-    LspReferences,
-    LspHover,
-    LspSignatureHelp,
-    LspDocumentSymbols,
-    LspCodeAction,
-    LspFormatBuffer,
-    /// Kill the active buffer's language server (if any) and spawn a fresh one.
-    LspRestart,
-    LspCallHierarchyIncoming,
-    LspCallHierarchyOutgoing,
-    /// Validate + prompt rename (`prepareRename` then `rename`).
-    LspPrepareRename,
-    /// Request + render code lenses (resolving those missing a command).
-    LspCodeLens,
-    /// RET in an `*lsp-xref*` / `*lsp-symbols*` list: visit the row's target.
-    LspXrefVisit,
-    /// RET in `*lsp-actions*`: apply the row's code action.
-    LspApplyCodeAction,
-    /// Rename the symbol at point to the given name (read via `read-string`).
-    LspRename(String),
-    /// `workspace/symbol` for the given query (read via `read-string`).
-    LspWorkspaceSymbol(String),
-    /// Generic LSP bridge: send `method` with params built from `kind`
-    /// (parsed from "position"|"document"|"range"|"region"|"positions"|"raw")
-    /// merged with `params` (a JSON object string), delivering the result JSON
-    /// to Steel fn `callback`. This exposes the whole protocol to Scheme.
-    LspRequest {
-        method: String,
-        kind: crate::lsp::ParamsKind,
-        params: String,
-        callback: String,
-    },
-    /// Jump to `uri` at `(line, character)` (a Scheme handler visiting a result).
-    LspGoto {
-        uri: String,
-        line: usize,
-        character: usize,
-    },
-    /// Apply a `WorkspaceEdit` (JSON) across files (rename / code action).
-    LspApplyWorkspaceEdit(String),
-    /// Apply `TextEdit[]` (JSON) to the active buffer (formatting).
-    LspApplyTextEdits(String),
+    /// Language-server protocol commands (navigation, edits, configuration, log).
+    Lsp(LspCmd),
     /// Push the current location onto the jump-back ring.
     XrefPushMarker,
     /// Pop the jump-back ring and return there (Emacs `pop-tag-mark`).
     XrefPopMarker,
-    /// Enable/disable LSP format-on-save for a language.
-    SetLspFormatOnSave(String, bool),
-    /// Configure `initializationOptions` (JSON string, or `""` to clear) sent
-    /// in `initialize` for a language server.
-    SetLspInitOptions(String, String),
-    /// Configure workspace settings (JSON string, or `""` to clear) pushed via
-    /// `workspace/didChangeConfiguration` and served to `workspace/configuration`.
-    SetLspSettings(String, String),
-    /// Request `textDocument/semanticTokens/full`, decode it, and deliver the
-    /// tokens (one `"line\tcol\tlength\ttype"` record per line) to Steel `callback`.
-    LspSemanticTokens(String),
-    /// Like `LspSemanticTokens` but only the viewport window (`/range`).
-    LspSemanticTokensRange(String),
-    /// Like `LspSemanticTokens` but via `/full/delta` when possible (live).
-    LspSemanticTokensDelta(String),
     // Tree-sitter (the live parse tree, queried on the UI thread).
     /// Run tree-sitter query `query` over the active buffer's parse tree and
     /// deliver the captures to Steel fn `callback` as one
@@ -769,8 +707,6 @@ pub enum EditorCommand {
     IsearchForward,
     IsearchBackward,
     // Modes / hooks
-    /// Start the language server for the current buffer (mode-hook friendly).
-    EnableLsp,
     /// Run a named function when a mode is enabled: `(add-hook "steel" "enable-lsp")`.
     AddHook(String, String),
     /// Remove a previously added mode hook.
@@ -792,10 +728,6 @@ pub enum EditorCommand {
     /// anywhere in the subtree under a watched root fires `directory-changed-hook`
     /// with the changed root. For magit watching a whole repo. Replace semantics.
     WatchTree(String, Vec<String>),
-    /// Configure a language server: `(set-lsp "rust" "rust-analyzer")`. The
-    /// env overrides in effect at the call (`with-process-env`) are captured
-    /// and applied whenever the server is spawned, like `dap-start`.
-    SetLsp(String, String, EnvOverrides),
     /// Map a file extension to a server key / config language:
     /// `(set-extension "rs" "rust")`.
     SetExtension(String, String),
@@ -1208,44 +1140,8 @@ pub enum EditorCommand {
     WsClose {
         id: u64,
     },
-    // ANVIL REPL — a second, independent Steel interpreter (see `crate::anvil`).
-    /// Evaluate `source` in the ANVIL REPL engine; deliver the printed result to
-    /// the Scheme callback `on_result` (SLIME's `slime-eval-async`).
-    AnvilEval {
-        source: String,
-        on_result: String,
-    },
-    /// Cancel the ANVIL REPL's current evaluation (SLIME's `C-c C-c`).
-    AnvilInterrupt,
-    /// Open (or switch to) the `*anvil-repl*` buffer.
-    AnvilReplOpen,
-    /// RET in the REPL: submit complete input, or continue it on a new line.
-    AnvilSendInput,
-    /// M-p (`true`, older) / M-n (`false`, newer) through the REPL's input history.
-    AnvilHistory(bool),
-    /// Rebuild the ANVIL REPL engine — a fresh image (SLIME's restart).
-    AnvilReset,
-    /// Load the active buffer's file into a *fresh* ANVIL image, rendering its
-    /// output and result in the REPL — the Steel test runner without a `steel`
-    /// CLI.
-    AnvilTestFile,
-    /// `eval-last-sexp` into the ANVIL image: the region, else the sexp before
-    /// point; the result is echoed.
-    AnvilEvalLastSexp,
-    /// Evaluate the top-level form at point in the ANVIL image (SLIME `C-M-x`).
-    /// The editor computes the form's bounds from the buffer and point.
-    AnvilEvalDefun,
-    /// `(load …)` the active buffer's file into the ANVIL image (SLIME `C-c C-l`).
-    AnvilLoadFile,
-    /// Show the ANVIL image's docstring for the symbol at point (SLIME `C-c C-d`).
-    AnvilDoc,
-    /// Macroexpand the region (or the form at point) against the image's macros
-    /// (SLIME `C-c RET`).
-    AnvilMacroexpand,
-    /// List live image bindings whose name contains `pattern` (SLIME `apropos`).
-    AnvilApropos(String),
-    /// Echo the image's one-line signature for the symbol at point — eldoc.
-    AnvilSignature,
+    /// ANVIL REPL commands (a second, independent Steel interpreter; see `crate::anvil`).
+    Anvil(AnvilCmd),
     // Terminal emulator.
     /// Open a terminal running `program` (login shell if empty) in a new
     /// `term-mode` buffer named `name`, backed by terminal `id`.
@@ -1358,32 +1254,134 @@ pub enum EditorCommand {
     SetWindowLayout(LayoutSpec),
     /// Rebuild all workspace tab groups as `(active?, layout)` (desktop restore).
     SetTabGroupLayouts(Vec<(bool, LayoutSpec)>),
-    // --- Buffer Multiplexer (scheme/multiplexer.scm) ------------------------------
+    /// Buffer Multiplexer host + client commands (`scheme/multiplexer.scm`).
+    Multiplexer(MultiplexerCmd),
+}
+
+/// Language-server protocol sub-commands routed via [`EditorCommand::Lsp`].
+#[derive(Debug, Clone)]
+pub enum LspCmd {
+    /// Configure a language server: `(set-lsp "rust" "rust-analyzer")`.
+    SetServer(String, String, EnvOverrides),
+    /// Start the language server for the current buffer (mode-hook friendly).
+    Enable,
+    /// Show captured language-server stderr (`*lsp-log*`).
+    ListLog,
+    Definition,
+    Declaration,
+    TypeDefinition,
+    Implementation,
+    References,
+    Hover,
+    SignatureHelp,
+    DocumentSymbols,
+    CodeAction,
+    FormatBuffer,
+    /// Kill the active buffer's language server (if any) and spawn a fresh one.
+    Restart,
+    CallHierarchyIncoming,
+    CallHierarchyOutgoing,
+    /// Validate + prompt rename (`prepareRename` then `rename`).
+    PrepareRename,
+    /// Request + render code lenses (resolving those missing a command).
+    CodeLens,
+    /// RET in an `*lsp-xref*` / `*lsp-symbols*` list: visit the row's target.
+    XrefVisit,
+    /// RET in `*lsp-actions*`: apply the row's code action.
+    ApplyCodeAction,
+    /// Rename the symbol at point to the given name (read via `read-string`).
+    Rename(String),
+    /// `workspace/symbol` for the given query (read via `read-string`).
+    WorkspaceSymbol(String),
+    /// Generic LSP bridge: send `method` with params built from `kind` merged
+    /// with `params` (a JSON object string), delivering the result JSON to
+    /// Steel fn `callback`.
+    Request {
+        method: String,
+        kind: crate::lsp::ParamsKind,
+        params: String,
+        callback: String,
+    },
+    /// Jump to `uri` at `(line, character)` (a Scheme handler visiting a result).
+    Goto {
+        uri: String,
+        line: usize,
+        character: usize,
+    },
+    /// Apply a `WorkspaceEdit` (JSON) across files (rename / code action).
+    ApplyWorkspaceEdit(String),
+    /// Apply `TextEdit[]` (JSON) to the active buffer (formatting).
+    ApplyTextEdits(String),
+    /// Enable/disable LSP format-on-save for a language.
+    SetFormatOnSave(String, bool),
+    /// Configure `initializationOptions` (JSON string, or `""` to clear).
+    SetInitOptions(String, String),
+    /// Configure workspace settings (JSON string, or `""` to clear).
+    SetSettings(String, String),
+    /// Request `textDocument/semanticTokens/full` and deliver to `callback`.
+    SemanticTokens(String),
+    /// Like `SemanticTokens` but only the viewport window (`/range`).
+    SemanticTokensRange(String),
+    /// Like `SemanticTokens` but via `/full/delta` when possible (live).
+    SemanticTokensDelta(String),
+}
+
+/// ANVIL REPL sub-commands routed via [`EditorCommand::Anvil`].
+#[derive(Debug, Clone)]
+pub enum AnvilCmd {
+    /// Evaluate `source` in the ANVIL REPL engine; deliver printed result to `on_result`.
+    Eval { source: String, on_result: String },
+    /// Cancel the ANVIL REPL's current evaluation (SLIME's `C-c C-c`).
+    Interrupt,
+    /// Open (or switch to) the `*anvil-repl*` buffer.
+    ReplOpen,
+    /// RET in the REPL: submit complete input, or continue it on a new line.
+    SendInput,
+    /// M-p (`true`, older) / M-n (`false`, newer) through the REPL's input history.
+    History(bool),
+    /// Rebuild the ANVIL REPL engine — a fresh image (SLIME's restart).
+    Reset,
+    /// Load the active buffer's file into a fresh ANVIL image.
+    TestFile,
+    /// `eval-last-sexp` into the ANVIL image.
+    EvalLastSexp,
+    /// Evaluate the top-level form at point in the ANVIL image (SLIME `C-M-x`).
+    EvalDefun,
+    /// `(load …)` the active buffer's file into the ANVIL image (SLIME `C-c C-l`).
+    LoadFile,
+    /// Show the ANVIL image's docstring for the symbol at point (SLIME `C-c C-d`).
+    Doc,
+    /// Macroexpand the region (or the form at point) against the image's macros.
+    Macroexpand,
+    /// List live image bindings whose name contains `pattern` (SLIME `apropos`).
+    Apropos(String),
+    /// Echo the image's one-line signature for the symbol at point — eldoc.
+    Signature,
+}
+
+/// Buffer Multiplexer host + client sub-commands routed via [`EditorCommand::Multiplexer`].
+#[derive(Debug, Clone)]
+pub enum MultiplexerCmd {
     /// Start hosting this Macros session over `"local-https"` or `"tailscale"`.
-    MultiplexerHostStart {
-        transport: String,
-    },
+    HostStart { transport: String },
     /// Stop hosting this Macros session and notify connected clients.
-    MultiplexerHostStop,
+    HostStop,
     /// Generate a 5-minute single-use pairing code + crisp inline PNG QR code.
-    MultiplexerHostCreatePairing,
+    HostCreatePairing,
     /// Revoke any active pairing code and delete its temporary QR PNG.
-    MultiplexerHostRevokePairing,
+    HostRevokePairing,
     /// Revoke a persisted paired device token by id and disconnect its live sessions.
-    MultiplexerHostRevokeToken(String),
+    HostRevokeToken(String),
     /// Kick a connected client by numeric client id.
-    MultiplexerHostKickClient(u64),
+    HostKickClient(u64),
     /// Update the active host auth policy (`"owner-only"`, `"tailnet-allowlist"`, `"token"`).
-    MultiplexerHostSetAuthPolicy(String),
+    HostSetAuthPolicy(String),
     /// Update the Tailnet allowlist CSV (`"alice@ex.com,bob@ex.com:ro"`).
-    MultiplexerHostSetAllowlist(String),
+    HostSetAllowlist(String),
     /// Explicitly share or hide a buffer by name (`shared = true/false`).
-    MultiplexerHostSetBufferShared {
-        name: String,
-        shared: bool,
-    },
+    HostSetBufferShared { name: String, shared: bool },
     /// Connect to a remote Macros multiplexer host.
-    MultiplexerConnect {
+    Connect {
         alias: String,
         url: String,
         token: Option<String>,
@@ -1391,47 +1389,28 @@ pub enum EditorCommand {
         save: bool,
     },
     /// Pair with a remote Macros host using a `macros+pair://...` URI.
-    MultiplexerPair {
+    Pair {
         pair_uri: String,
         alias: Option<String>,
     },
     /// Disconnect from a connected remote host by alias.
-    MultiplexerDisconnect(String),
+    Disconnect(String),
     /// Remove a saved host from `hosts.json`.
-    MultiplexerRemoveSavedHost(String),
+    RemoveSavedHost(String),
     /// Open (or switch to) a remote buffer `host:name`.
-    MultiplexerOpenRemoteBuffer {
-        alias: String,
-        remote_name: String,
-    },
-    /// Open a file on a connected remote host (`ClientMsg::OpenFile`) and
-    /// switch to the resulting `host:name` buffer once advertised.
-    MultiplexerOpenRemoteFile {
-        alias: String,
-        path: String,
-    },
-    /// Spawn a new terminal buffer on a connected remote host (`ClientMsg::SpawnTerminal`)
-    /// and switch to it once advertised.
-    MultiplexerSpawnTerminal {
-        alias: String,
-        directory: String,
-    },
-    /// Open Magit status on a connected remote host (`ClientMsg::OpenMagit`)
-    /// for `directory` (or the active remote terminal/file directory) and
-    /// switch to `host:*magit*` once advertised.
-    MultiplexerOpenMagit {
-        alias: String,
-        directory: String,
-    },
+    OpenRemoteBuffer { alias: String, remote_name: String },
+    /// Open a file on a connected remote host (`ClientMsg::OpenFile`).
+    OpenRemoteFile { alias: String, path: String },
+    /// Spawn a new terminal buffer on a connected remote host (`ClientMsg::SpawnTerminal`).
+    SpawnTerminal { alias: String, directory: String },
+    /// Open Magit status on a connected remote host (`ClientMsg::OpenMagit`).
+    OpenMagit { alias: String, directory: String },
     /// Enter or exit remote-focused mode (`""` exits back to hybrid mode).
-    MultiplexerFocusHost(String),
+    FocusHost(String),
     /// Reply to a remote Special-buffer prompt (`PromptRequest`).
-    MultiplexerPromptAnswer(Option<String>),
+    PromptAnswer(Option<String>),
     /// Update one field of persisted `multiplexer/config.json`.
-    MultiplexerSetConfigField {
-        key: String,
-        value: String,
-    },
+    SetConfigField { key: String, value: String },
 }
 
 impl EditorCommand {
@@ -1462,10 +1441,12 @@ impl EditorCommand {
                 | SplitWindowTerminalBelow
                 | KillBufferNamed(_)
                 | KillBufferAndWindowNamed(_)
-                | MultiplexerOpenRemoteBuffer { .. }
-                | MultiplexerOpenRemoteFile { .. }
-                | MultiplexerSpawnTerminal { .. }
-                | MultiplexerOpenMagit { .. }
+                | Multiplexer(
+                    MultiplexerCmd::OpenRemoteBuffer { .. }
+                        | MultiplexerCmd::OpenRemoteFile { .. }
+                        | MultiplexerCmd::SpawnTerminal { .. }
+                        | MultiplexerCmd::OpenMagit { .. }
+                )
                 | NextBuffer
                 | PreviousBuffer
                 | SelectWindow(_)
@@ -1489,15 +1470,14 @@ impl EditorCommand {
                 | SetSpecialMode(_)
                 | EnterMacrosSteel
                 | ListMessages
-                | ListLspLog
+                | Lsp(LspCmd::ListLog | LspCmd::Goto { .. })
                 | McpServerInfo
-                | LspGoto { .. }
                 | RestoreFileBuffers(_)
                 | RestoreTerminalBuffers(_)
                 | SetWindowLayout(_)
                 | SetTabGroupLayouts(_)
                 | AppendToBuffer { .. }
-                | AnvilReplOpen
+                | Anvil(AnvilCmd::ReplOpen)
                 | MakeTerminal { .. }
                 | TerminalPrevPrompt
                 | TerminalNextPrompt

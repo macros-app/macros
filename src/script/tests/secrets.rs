@@ -145,7 +145,7 @@ mod secrets_primitives {
                 }
                 // The language server is spawned much later (on first visit
                 // of a Go file), but with the env of the configuring extent.
-                EditorCommand::SetLsp(_, _, env) => {
+                EditorCommand::Lsp(LspCmd::SetServer(_, _, env)) => {
                     assert_eq!(pairs(env), dyn_then);
                     seen += 1;
                 }
