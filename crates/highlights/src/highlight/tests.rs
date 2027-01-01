@@ -192,20 +192,92 @@ fn extensions_map_to_languages() {
         ("cls", "latex"),
         ("typ", "typst"),
         ("mmd", "mermaid"),
+        ("swift", "swift"),
+        ("cs", "csharp"),
+        ("kt", "kotlin"),
+        ("kts", "kotlin"),
+        ("php", "php"),
+        ("nix", "nix"),
+        ("dockerfile", "dockerfile"),
+        ("containerfile", "dockerfile"),
+        ("mk", "makefile"),
+        ("mak", "makefile"),
+        ("xml", "xml"),
+        ("plist", "xml"),
+        ("csproj", "xml"),
+        ("proto", "protobuf"),
+        ("tf", "hcl"),
+        ("tfvars", "hcl"),
+        ("hcl", "hcl"),
+        ("fish", "fish"),
     ] {
         assert_eq!(language_for_extension(ext), Some(lang), "extension {ext}");
     }
     assert_eq!(language_for_extension("nope"), None);
     // Exact basenames resolve through the filenames column of the same
-    // table — extensionless files like Dune's can't match by extension.
-    for name in ["dune", "dune-project", "dune-workspace"] {
-        assert_eq!(language_for_filename(name), Some("scheme"), "file {name}");
+    // table — extensionless files like Dune's, Dockerfile, and Makefile can't
+    // match by extension.
+    for (name, lang) in [
+        ("dune", "scheme"),
+        ("dune-project", "scheme"),
+        ("dune-workspace", "scheme"),
+        ("Dockerfile", "dockerfile"),
+        ("Containerfile", "dockerfile"),
+        ("Makefile", "makefile"),
+        ("makefile", "makefile"),
+        ("GNUmakefile", "makefile"),
+    ] {
+        assert_eq!(language_for_filename(name), Some(lang), "file {name}");
     }
     assert_eq!(language_for_filename("main.rs"), None, "exact match only");
     // Injection tags resolve through the same table.
     assert_eq!(injection_lang_id("C++"), Some("cpp"));
     assert_eq!(injection_lang_id(" shell "), Some("bash"));
+    assert_eq!(injection_lang_id("c#"), Some("csharp"));
+    assert_eq!(injection_lang_id("terraform"), Some("hcl"));
+    assert_eq!(injection_lang_id("docker"), Some("dockerfile"));
+    assert_eq!(injection_lang_id("make"), Some("makefile"));
+    assert_eq!(injection_lang_id("proto"), Some("protobuf"));
     assert_eq!(injection_lang_id("markdown"), None, "no recursion");
+}
+
+#[test]
+fn newly_bundled_common_languages_produce_highlight_spans() {
+    for (lang, sample) in [
+        (
+            "swift",
+            "func greet(name: String) -> String { return \"hi\" }\n",
+        ),
+        (
+            "csharp",
+            "public class App { static void Main() { var x = 1; } }\n",
+        ),
+        ("kotlin", "fun greet(name: String): String = \"hi\"\n"),
+        ("php", "<?php function greet($name) { return \"hi\"; }\n"),
+        ("nix", "{ pkgs }: let x = 1; in pkgs.hello\n"),
+        ("dockerfile", "FROM alpine:3.20\nRUN echo \"hi\"\n"),
+        ("makefile", "all:\n\techo \"hi\"\n"),
+        ("xml", "<?xml version=\"1.0\"?><root attr=\"1\">hi</root>\n"),
+        (
+            "protobuf",
+            "syntax = \"proto3\";\nmessage User { string name = 1; }\n",
+        ),
+        (
+            "hcl",
+            "resource \"null_resource\" \"demo\" {\n  count = 1\n}\n",
+        ),
+        ("fish", "function greet\n  echo \"hi\"\nend\n"),
+    ] {
+        let mut h = Highlighter::for_language(lang)
+            .unwrap_or_else(|| panic!("highlighter failed to load for {lang}"));
+        let rope = Rope::from_str(sample);
+        h.set_text(&rope);
+        let spans = h.spans_in(&rope, 0..sample.len());
+        assert!(
+            !faces(&spans).is_empty(),
+            "expected non-empty highlight faces for {lang}"
+        );
+    }
 }
 
 /// Reindenting a conventionally-formatted program must leave it alone:
@@ -1416,8 +1488,10 @@ fn markup_captures_alias_to_faces() {
 #[test]
 fn every_grammar_capture_resolves_to_a_face() {
     // Not visible faces: injected-region and spellcheck markers, error nodes,
-    // and PowerShell's whole-span `@array` / `@assignvalue` markers (coloring
-    // those would paint an entire `@(...)` or assignment right-hand side).
+    // PowerShell's whole-span `@array` / `@assignvalue` markers (coloring those
+    // would paint an entire `@(...)` or assignment right-hand side), and
+    // tree-sitter-make's `@clean` predicate-helper capture (always paired with
+    // `@string.regex` or `@constant.builtin`).
     const ALLOWED_UNMAPPED: &[&str] = &[
         "embedded",
         "spell",
@@ -1426,6 +1500,7 @@ fn every_grammar_capture_resolves_to_a_face() {
         "error",
         "array",
         "assignvalue",
+        "clean",
     ];
     for lang in BUNDLED_LANGUAGES {
         let lang = *lang;
@@ -1437,7 +1512,11 @@ fn every_grammar_capture_resolves_to_a_face() {
             .iter()
             .copied()
             .filter(|n| {
+                // `none` explicitly disables highlighting; bare `markup` is
+                // XML's `(CharData) @markup` body text (rendered in default
+                // foreground — `markup.*` sub-captures must still map).
                 *n != "none"
+                    && *n != "markup"
                     && !n.starts_with('_')
                     && !ALLOWED_UNMAPPED.contains(&n.split('.').next().unwrap_or(n))
                     && face_for_capture(n).is_none()

@@ -72,8 +72,16 @@
   <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".go" Type="string" Value=".go" />
   <RegistryValue Root="HKLM" Key="Software\Classes\.zig\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
   <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".zig" Type="string" Value=".zig" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.swift\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".swift" Type="string" Value=".swift" />
   <RegistryValue Root="HKLM" Key="Software\Classes\.java\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
   <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".java" Type="string" Value=".java" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.kt\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".kt" Type="string" Value=".kt" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.kts\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".kts" Type="string" Value=".kts" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.cs\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".cs" Type="string" Value=".cs" />
   <RegistryValue Root="HKLM" Key="Software\Classes\.scala\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
   <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".scala" Type="string" Value=".scala" />
   <RegistryValue Root="HKLM" Key="Software\Classes\.sc\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
@@ -86,6 +94,8 @@
   <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".pyi" Type="string" Value=".pyi" />
   <RegistryValue Root="HKLM" Key="Software\Classes\.rb\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
   <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".rb" Type="string" Value=".rb" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.php\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".php" Type="string" Value=".php" />
   <RegistryValue Root="HKLM" Key="Software\Classes\.lua\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
   <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".lua" Type="string" Value=".lua" />
   <RegistryValue Root="HKLM" Key="Software\Classes\.r\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
@@ -96,6 +106,8 @@
   <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".bash" Type="string" Value=".bash" />
   <RegistryValue Root="HKLM" Key="Software\Classes\.zsh\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
   <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".zsh" Type="string" Value=".zsh" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.fish\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".fish" Type="string" Value=".fish" />
   <RegistryValue Root="HKLM" Key="Software\Classes\.ps1\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
   <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".ps1" Type="string" Value=".ps1" />
   <RegistryValue Root="HKLM" Key="Software\Classes\.psm1\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
@@ -118,6 +130,20 @@
   <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".html" Type="string" Value=".html" />
   <RegistryValue Root="HKLM" Key="Software\Classes\.htm\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
   <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".htm" Type="string" Value=".htm" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.xml\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".xml" Type="string" Value=".xml" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.svg\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".svg" Type="string" Value=".svg" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.plist\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".plist" Type="string" Value=".plist" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.csproj\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".csproj" Type="string" Value=".csproj" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.xaml\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".xaml" Type="string" Value=".xaml" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.wxs\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".wxs" Type="string" Value=".wxs" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.wxi\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".wxi" Type="string" Value=".wxi" />
   <RegistryValue Root="HKLM" Key="Software\Classes\.css\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
   <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".css" Type="string" Value=".css" />
   <RegistryValue Root="HKLM" Key="Software\Classes\.json\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
@@ -138,6 +164,24 @@
   <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".yml" Type="string" Value=".yml" />
   <RegistryValue Root="HKLM" Key="Software\Classes\.toml\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
   <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".toml" Type="string" Value=".toml" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.nix\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".nix" Type="string" Value=".nix" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.dockerfile\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".dockerfile" Type="string" Value=".dockerfile" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.containerfile\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".containerfile" Type="string" Value=".containerfile" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.mk\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".mk" Type="string" Value=".mk" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.mak\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".mak" Type="string" Value=".mak" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.proto\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".proto" Type="string" Value=".proto" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.hcl\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".hcl" Type="string" Value=".hcl" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.tf\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".tf" Type="string" Value=".tf" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\.tfvars\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
+  <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".tfvars" Type="string" Value=".tfvars" />
   <RegistryValue Root="HKLM" Key="Software\Classes\.sql\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
   <RegistryValue Root="HKLM" Key="Software\Classes\Applications\macros.exe\SupportedTypes" Name=".sql" Type="string" Value=".sql" />
   <RegistryValue Root="HKLM" Key="Software\Classes\.tex\OpenWithProgids" Name="Macros.File" Type="string" Value="Macros.File" />
