@@ -125,201 +125,116 @@ impl IconAppearance {
     }
 }
 
-/// Visual icon displayed to the left of a tab label and on the left side of
-/// each buffer's title header bar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TabIcon {
+macro_rules! define_tab_icons {
+    (
+        $(
+            $variant:ident => ($name:literal $(, $alias:literal)*)
+        ),* $(,)?
+    ) => {
+        /// Visual icon displayed to the left of a tab label and on the left side of
+        /// each buffer's title header bar.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum TabIcon {
+            $( $variant, )*
+            /// Plugin- or user-registered custom icon backed by the runtime icon registry.
+            Custom(CustomIconId),
+        }
+
+        impl TabIcon {
+            /// Every bundled tab icon variant (used by tests to verify asset coverage
+            /// and SVG rasterization).
+            #[cfg(test)]
+            pub const ALL: &'static [Self] = &[
+                $( Self::$variant, )*
+            ];
+
+            /// Canonical names of all built-in tab icons (in declaration order).
+            pub const BUILTIN_NAMES: &'static [&'static str] = &[
+                $( $name, )*
+            ];
+
+            /// Embedded asset path inside `assets/` for GPUI's `AssetRegistry`, or
+            /// `None` for runtime-registered custom plugin icons.
+            pub const fn asset_path(self) -> Option<&'static str> {
+                match self {
+                    $( Self::$variant => Some(concat!("icons/tabs/", $name, ".png")), )*
+                    Self::Custom(_) => None,
+                }
+            }
+
+            fn builtin_from_name(norm: &str) -> Option<Self> {
+                match norm {
+                    $( $name $( | $alias )* => Some(Self::$variant), )*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+define_tab_icons! {
     // Real AI coding agent brand icons.
-    Antigravity,
-    Claude,
-    Cursor,
-    Codex,
-    Gemini,
-    Copilot,
-    Aider,
-    OpenCode,
+    Antigravity => ("antigravity", "agy"),
+    Claude => ("claude", "claude-code"),
+    Cursor => ("cursor", "cursor-agent"),
+    Codex => ("codex"),
+    Gemini => ("gemini"),
+    Copilot => ("copilot"),
+    Aider => ("aider"),
+    OpenCode => ("opencode"),
 
     // Common buffer, language, and tool tab types.
-    Terminal,
-    Macros,
-    Rust,
-    Python,
-    TypeScript,
-    JavaScript,
-    Scheme,
-    C,
-    Cpp,
-    Go,
-    Zig,
-    Java,
-    Ruby,
-    Lua,
-    Swift,
-    CSharp,
-    Kotlin,
-    Php,
-    Nix,
-    Elixir,
-    Haskell,
-    OCaml,
-    R,
-    Scala,
-    Shell,
-    Docker,
-    Html,
-    Css,
-    Json,
-    Yaml,
-    Toml,
-    Config,
-    Sql,
-    Markdown,
-    Org,
-    Prose,
-    Grid,
-    Hex,
-    Git,
-    Folder,
-    Search,
-    Web,
-    Help,
-    Debug,
-    Image,
-    Code,
-    Text,
-    File,
-
-    /// Plugin- or user-registered custom icon backed by the runtime icon registry.
-    Custom(CustomIconId),
+    Terminal => ("terminal", "term", "eshell"),
+    Macros => ("macros", "scratch", "welcome", "anvil", "ibuffer", "multiplexer"),
+    Rust => ("rust", "rs"),
+    Python => ("python", "py"),
+    TypeScript => ("typescript", "ts", "tsx"),
+    JavaScript => ("javascript", "js", "jsx"),
+    Scheme => ("scheme", "steel", "scm", "lisp"),
+    C => ("c"),
+    Cpp => ("cpp", "c++"),
+    Go => ("go", "golang"),
+    Zig => ("zig"),
+    Java => ("java"),
+    Ruby => ("ruby", "rb"),
+    Lua => ("lua"),
+    Swift => ("swift"),
+    CSharp => ("csharp", "c#", "cs"),
+    Kotlin => ("kotlin", "kt"),
+    Php => ("php"),
+    Nix => ("nix"),
+    Elixir => ("elixir", "ex", "exs"),
+    Haskell => ("haskell", "hs"),
+    OCaml => ("ocaml", "ml"),
+    R => ("r"),
+    Scala => ("scala", "sbt"),
+    Shell => ("shell", "bash", "sh", "zsh", "fish", "powershell", "ps1"),
+    Docker => ("docker", "dockerfile", "container"),
+    Html => ("html", "xml"),
+    Css => ("css", "scss"),
+    Json => ("json"),
+    Yaml => ("yaml", "yml"),
+    Toml => ("toml"),
+    Config => ("config"),
+    Sql => ("sql"),
+    Markdown => ("markdown", "md"),
+    Org => ("org", "org-agenda"),
+    Prose => ("prose", "writer"),
+    Grid => ("grid", "spreadsheet", "sheet", "csv", "xlsx"),
+    Hex => ("hex", "hexl", "binary"),
+    Git => ("git", "magit", "diff", "ediff"),
+    Folder => ("folder", "dired", "dir", "directory"),
+    Search => ("search", "grep", "occur"),
+    Web => ("web", "browser", "skim", "feeds"),
+    Help => ("help", "docs", "doc"),
+    Debug => ("debug", "dap", "compile"),
+    Image => ("image", "plot", "chart"),
+    Code => ("code"),
+    Text => ("text", "txt"),
+    File => ("file", "buffer", "empty"),
 }
 
 impl TabIcon {
-    /// Every bundled tab icon variant (used by tests to verify asset coverage
-    /// and SVG rasterization).
-    #[cfg(test)]
-    pub const ALL: &'static [Self] = &[
-        Self::Antigravity,
-        Self::Claude,
-        Self::Cursor,
-        Self::Codex,
-        Self::Gemini,
-        Self::Copilot,
-        Self::Aider,
-        Self::OpenCode,
-        Self::Terminal,
-        Self::Macros,
-        Self::Rust,
-        Self::Python,
-        Self::TypeScript,
-        Self::JavaScript,
-        Self::Scheme,
-        Self::C,
-        Self::Cpp,
-        Self::Go,
-        Self::Zig,
-        Self::Java,
-        Self::Ruby,
-        Self::Lua,
-        Self::Swift,
-        Self::CSharp,
-        Self::Kotlin,
-        Self::Php,
-        Self::Nix,
-        Self::Elixir,
-        Self::Haskell,
-        Self::OCaml,
-        Self::R,
-        Self::Scala,
-        Self::Shell,
-        Self::Docker,
-        Self::Html,
-        Self::Css,
-        Self::Json,
-        Self::Yaml,
-        Self::Toml,
-        Self::Config,
-        Self::Sql,
-        Self::Markdown,
-        Self::Org,
-        Self::Prose,
-        Self::Grid,
-        Self::Hex,
-        Self::Git,
-        Self::Folder,
-        Self::Search,
-        Self::Web,
-        Self::Help,
-        Self::Debug,
-        Self::Image,
-        Self::Code,
-        Self::Text,
-        Self::File,
-    ];
-
-    /// Embedded asset path inside `assets/` for GPUI's `AssetRegistry`, or
-    /// `None` for runtime-registered custom plugin icons.
-    pub const fn asset_path(self) -> Option<&'static str> {
-        match self {
-            Self::Antigravity => Some("icons/tabs/antigravity.png"),
-            Self::Claude => Some("icons/tabs/claude.png"),
-            Self::Cursor => Some("icons/tabs/cursor.png"),
-            Self::Codex => Some("icons/tabs/codex.png"),
-            Self::Gemini => Some("icons/tabs/gemini.png"),
-            Self::Copilot => Some("icons/tabs/copilot.png"),
-            Self::Aider => Some("icons/tabs/aider.png"),
-            Self::OpenCode => Some("icons/tabs/opencode.png"),
-            Self::Terminal => Some("icons/tabs/terminal.png"),
-            Self::Macros => Some("icons/tabs/macros.png"),
-            Self::Rust => Some("icons/tabs/rust.png"),
-            Self::Python => Some("icons/tabs/python.png"),
-            Self::TypeScript => Some("icons/tabs/typescript.png"),
-            Self::JavaScript => Some("icons/tabs/javascript.png"),
-            Self::Scheme => Some("icons/tabs/scheme.png"),
-            Self::C => Some("icons/tabs/c.png"),
-            Self::Cpp => Some("icons/tabs/cpp.png"),
-            Self::Go => Some("icons/tabs/go.png"),
-            Self::Zig => Some("icons/tabs/zig.png"),
-            Self::Java => Some("icons/tabs/java.png"),
-            Self::Ruby => Some("icons/tabs/ruby.png"),
-            Self::Lua => Some("icons/tabs/lua.png"),
-            Self::Swift => Some("icons/tabs/swift.png"),
-            Self::CSharp => Some("icons/tabs/csharp.png"),
-            Self::Kotlin => Some("icons/tabs/kotlin.png"),
-            Self::Php => Some("icons/tabs/php.png"),
-            Self::Nix => Some("icons/tabs/nix.png"),
-            Self::Elixir => Some("icons/tabs/elixir.png"),
-            Self::Haskell => Some("icons/tabs/haskell.png"),
-            Self::OCaml => Some("icons/tabs/ocaml.png"),
-            Self::R => Some("icons/tabs/r.png"),
-            Self::Scala => Some("icons/tabs/scala.png"),
-            Self::Shell => Some("icons/tabs/shell.png"),
-            Self::Docker => Some("icons/tabs/docker.png"),
-            Self::Html => Some("icons/tabs/html.png"),
-            Self::Css => Some("icons/tabs/css.png"),
-            Self::Json => Some("icons/tabs/json.png"),
-            Self::Yaml => Some("icons/tabs/yaml.png"),
-            Self::Toml => Some("icons/tabs/toml.png"),
-            Self::Config => Some("icons/tabs/config.png"),
-            Self::Sql => Some("icons/tabs/sql.png"),
-            Self::Markdown => Some("icons/tabs/markdown.png"),
-            Self::Org => Some("icons/tabs/org.png"),
-            Self::Prose => Some("icons/tabs/prose.png"),
-            Self::Grid => Some("icons/tabs/grid.png"),
-            Self::Hex => Some("icons/tabs/hex.png"),
-            Self::Git => Some("icons/tabs/git.png"),
-            Self::Folder => Some("icons/tabs/folder.png"),
-            Self::Search => Some("icons/tabs/search.png"),
-            Self::Web => Some("icons/tabs/web.png"),
-            Self::Help => Some("icons/tabs/help.png"),
-            Self::Debug => Some("icons/tabs/debug.png"),
-            Self::Image => Some("icons/tabs/image.png"),
-            Self::Code => Some("icons/tabs/code.png"),
-            Self::Text => Some("icons/tabs/text.png"),
-            Self::File => Some("icons/tabs/file.png"),
-            Self::Custom(_) => None,
-        }
-    }
-
     /// Embedded asset path inside `assets/` for GPUI's `AssetRegistry`,
     /// choosing a light-mode variant when one exists for this icon.
     pub const fn asset_path_for(self, appearance: IconAppearance) -> Option<&'static str> {
@@ -367,130 +282,6 @@ impl TabIcon {
             return Some(custom);
         }
         Self::builtin_from_name(norm)
-    }
-
-    /// Canonical names of all built-in tab icons (in declaration order).
-    pub const BUILTIN_NAMES: &'static [&'static str] = &[
-        "antigravity",
-        "claude",
-        "cursor",
-        "codex",
-        "gemini",
-        "copilot",
-        "aider",
-        "opencode",
-        "terminal",
-        "macros",
-        "rust",
-        "python",
-        "typescript",
-        "javascript",
-        "scheme",
-        "c",
-        "cpp",
-        "go",
-        "zig",
-        "java",
-        "ruby",
-        "lua",
-        "swift",
-        "csharp",
-        "kotlin",
-        "php",
-        "nix",
-        "elixir",
-        "haskell",
-        "ocaml",
-        "r",
-        "scala",
-        "shell",
-        "docker",
-        "html",
-        "css",
-        "json",
-        "yaml",
-        "toml",
-        "config",
-        "sql",
-        "markdown",
-        "org",
-        "prose",
-        "grid",
-        "hex",
-        "git",
-        "folder",
-        "search",
-        "web",
-        "help",
-        "debug",
-        "image",
-        "code",
-        "text",
-        "file",
-    ];
-
-    fn builtin_from_name(norm: &str) -> Option<Self> {
-        match norm {
-            "antigravity" | "agy" => Some(Self::Antigravity),
-            "claude" | "claude-code" => Some(Self::Claude),
-            "cursor" | "cursor-agent" => Some(Self::Cursor),
-            "codex" => Some(Self::Codex),
-            "gemini" => Some(Self::Gemini),
-            "copilot" => Some(Self::Copilot),
-            "aider" => Some(Self::Aider),
-            "opencode" => Some(Self::OpenCode),
-            "terminal" | "term" | "eshell" => Some(Self::Terminal),
-            "macros" | "scratch" | "welcome" | "anvil" | "ibuffer" | "multiplexer" => {
-                Some(Self::Macros)
-            }
-            "rust" | "rs" => Some(Self::Rust),
-            "python" | "py" => Some(Self::Python),
-            "typescript" | "ts" | "tsx" => Some(Self::TypeScript),
-            "javascript" | "js" | "jsx" => Some(Self::JavaScript),
-            "scheme" | "steel" | "scm" | "lisp" => Some(Self::Scheme),
-            "c" => Some(Self::C),
-            "cpp" | "c++" => Some(Self::Cpp),
-            "go" | "golang" => Some(Self::Go),
-            "zig" => Some(Self::Zig),
-            "java" => Some(Self::Java),
-            "ruby" | "rb" => Some(Self::Ruby),
-            "lua" => Some(Self::Lua),
-            "swift" => Some(Self::Swift),
-            "csharp" | "c#" | "cs" => Some(Self::CSharp),
-            "kotlin" | "kt" => Some(Self::Kotlin),
-            "php" => Some(Self::Php),
-            "nix" => Some(Self::Nix),
-            "elixir" | "ex" | "exs" => Some(Self::Elixir),
-            "haskell" | "hs" => Some(Self::Haskell),
-            "ocaml" | "ml" => Some(Self::OCaml),
-            "r" => Some(Self::R),
-            "scala" | "sbt" => Some(Self::Scala),
-            "shell" | "bash" | "sh" | "zsh" | "fish" | "powershell" | "ps1" => Some(Self::Shell),
-            "docker" | "dockerfile" | "container" => Some(Self::Docker),
-            "html" | "xml" => Some(Self::Html),
-            "css" | "scss" => Some(Self::Css),
-            "json" => Some(Self::Json),
-            "yaml" | "yml" => Some(Self::Yaml),
-            "toml" => Some(Self::Toml),
-            "config" => Some(Self::Config),
-            "sql" => Some(Self::Sql),
-            "markdown" | "md" => Some(Self::Markdown),
-            "org" | "org-agenda" => Some(Self::Org),
-            "prose" | "writer" => Some(Self::Prose),
-            "grid" | "spreadsheet" | "sheet" | "csv" | "xlsx" => Some(Self::Grid),
-            "hex" | "hexl" | "binary" => Some(Self::Hex),
-            "git" | "magit" | "diff" | "ediff" => Some(Self::Git),
-            "folder" | "dired" | "dir" | "directory" => Some(Self::Folder),
-            "search" | "grep" | "occur" => Some(Self::Search),
-            "web" | "browser" | "skim" | "feeds" => Some(Self::Web),
-            "help" | "docs" | "doc" => Some(Self::Help),
-            "debug" | "dap" | "compile" => Some(Self::Debug),
-            "image" | "plot" | "chart" => Some(Self::Image),
-            "code" => Some(Self::Code),
-            "text" | "txt" => Some(Self::Text),
-            "file" | "buffer" | "empty" => Some(Self::File),
-            _ => None,
-        }
     }
 }
 

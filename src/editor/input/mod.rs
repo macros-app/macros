@@ -34,7 +34,194 @@ pub(super) enum Handled {
     No,
 }
 
+/// Result of resolving a key sequence against a dedicated buffer-mode keymap
+/// (such as `grid-mode` or `hex-mode`) and its optional modal overlay.
+pub(super) enum ModalModeKey {
+    Bound(String),
+    Prefix,
+    Miss,
+}
+
 impl Editor {
+    /// Extract the command symbol name from a bound Scheme expression like
+    /// `"(grid-down)"` or `"hex-forward-byte"`.
+    pub(super) fn expr_command_name(expr: &str) -> &str {
+        expr.trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .split(char::is_whitespace)
+            .next()
+            .unwrap_or("")
+    }
+
+    /// Resolve `sequence` against the active modal overlay (`<prefix>:<mode>`)
+    /// when evil/helix is intercepting, then fall back to the base `mode` map.
+    pub(super) fn resolve_modal_mode_key(&self, mode: &str, sequence: &str) -> ModalModeKey {
+        let overlay = self
+            .evil_intercepts()
+            .then(|| format!("{}:{mode}", self.modal_collection_prefix()));
+        for km in overlay.as_deref().into_iter().chain([mode]) {
+            if let Some(expr) = self.keymap.resolve_mode(km, sequence) {
+                return ModalModeKey::Bound(expr.to_string());
+            }
+            if self.keymap.is_prefix_mode(km, sequence) {
+                return ModalModeKey::Prefix;
+            }
+        }
+        ModalModeKey::Miss
+    }
+
+    /// Join `self.pending_keys` with `key` into `(pending, full_sequence)`.
+    pub(super) fn modal_sequence_for(&self, key: &str) -> (String, String) {
+        let pending = self.pending_keys.join(" ");
+        let sequence = if pending.is_empty() {
+            key.to_string()
+        } else {
+            format!("{pending} {key}")
+        };
+        (pending, sequence)
+    }
+
+    /// Accumulate a Vim/Helix numeric count prefix (`5G`, `3j`, `5l`) when
+    /// modal editing is active, no prefix sequence is pending, and `plain` is
+    /// a non-modified digit (`0` only after a nonzero digit).
+    pub(super) fn try_modal_count_digit(
+        &mut self,
+        chord: &str,
+        modal: bool,
+        plain: bool,
+        max_count: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if modal
+            && self.pending_keys.is_empty()
+            && plain
+            && let Some(d) = chord.parse::<usize>().ok().filter(|&d| d < 10)
+            && (d != 0 || self.modal_count.is_some())
+        {
+            let n = self.modal_count.unwrap_or(0).saturating_mul(10) + d;
+            self.modal_count = Some(n.min(max_count));
+            self.status = format!("{n}").into();
+            cx.notify();
+            cx.stop_propagation();
+            return true;
+        }
+        false
+    }
+
+    /// Record a prefix chord and echo `<pretty>-` in the status area.
+    pub(super) fn push_pending_prefix(
+        &mut self,
+        chord: String,
+        sequence: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_keys.push(chord);
+        self.status = format!("{}-", pretty_sequence(sequence)).into();
+        cx.notify();
+        cx.stop_propagation();
+    }
+
+    /// Finalize an in-progress Emacs universal-argument (`C-u N`) when an
+    /// action key (arrows, Tab, Enter, …) arrives.
+    pub(super) fn finish_pending_uarg(&mut self) {
+        if self.uarg.reading {
+            self.uarg.pending = Some(prefix_arg_value(self.uarg.digits, self.uarg.cu));
+            self.reset_uarg();
+        }
+    }
+
+    /// Whether `sequence` matches or starts a modal leader binding (`SPC f f`).
+    pub(super) fn is_modal_leader_sequence(
+        &self,
+        ks: &Keystroke,
+        sequence: &str,
+        modal: bool,
+    ) -> bool {
+        modal
+            && !ks.modifiers.platform
+            && !matches!(
+                self.keymap.resolve_leader(None, sequence),
+                LeaderMatch::Miss
+            )
+    }
+
+    /// Whether the active global/mode keymaps bind or prefix `sequence`.
+    pub(super) fn is_global_key_sequence(&self, sequence: &str) -> bool {
+        self.keymap.resolve(&self.active.modes, sequence).is_some()
+            || self.keymap.is_prefix(&self.active.modes, sequence)
+    }
+
+    /// Handle a non-text key (Enter/Tab/Backspace/Delete) in a special buffer:
+    /// resolve it against the buffer's keymap and run any binding. Returns
+    /// whether the active buffer is special (so callers skip the edit fallback).
+    pub(super) fn special_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if self.active.special.is_none() {
+            return false;
+        }
+        // Escape ends a keyboard selection before the buffer sees it.
+        if self.special_selecting() && key == "escape" {
+            self.special_select_end(cx);
+            return true;
+        }
+        if let Some(expr) = self
+            .keymap
+            .resolve(&self.active.modes, key)
+            .map(str::to_string)
+        {
+            self.run_script(&expr, cx);
+        }
+        true // read-only: the key is consumed whether or not it was bound
+    }
+
+    /// In a NORMAL (editable) buffer, let an active mode rebind a special key
+    /// (Enter/Tab) — Emacs's major modes do this (comint RET, etc.). Returns
+    /// whether a binding ran; if not, the caller does the default edit.
+    pub(super) fn mode_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        match self
+            .keymap
+            .resolve(&self.active.modes, key)
+            .map(str::to_string)
+        {
+            Some(expr) => {
+                self.run_script(&expr, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Let the active modal keymap claim an OS-special key (Tab, Enter, the
+    /// arrows, Home/End, Backspace, Delete).
+    ///
+    /// Those keys are bound as gpui actions, which dispatch BEFORE the raw
+    /// key-down listener, so they never reach [`Editor::on_key_down`] and never
+    /// reach the evil/helix keymaps. Without this hook `(define-key
+    /// "evil-normal" "tab" …)` is silently dead: it resolves against a keymap
+    /// nothing consults. Called first from each `act_*` handler, so a modal
+    /// binding wins over the built-in behaviour; unbound falls through
+    /// untouched, which keeps every default intact.
+    ///
+    /// Only consulted while the modal layer is intercepting, so this is inert
+    /// under plain Emacs keys.
+    pub(super) fn modal_action_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if !self.evil_intercepts() || self.active.special.is_some() {
+            return false;
+        }
+        let state = self.evil_keymap();
+        match self
+            .keymap
+            .resolve_evil(state, &self.active.modes, key)
+            .map(str::to_string)
+        {
+            Some(expr) => {
+                self.dispatch_recorded(&expr, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// One ASCII digit `0`–`9` if `key` is exactly that, else `None`.
     pub(super) fn ascii_digit(key: &str) -> Option<i64> {
         let mut chars = key.chars();

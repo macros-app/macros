@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use gpui::{Context, Keystroke, MouseButton, Pixels, Point};
 
-use super::super::input::Handled;
+use super::super::input::{Handled, ModalModeKey};
 use super::super::*;
 use super::*;
 use sheets::formula::refs::Axis;
@@ -321,30 +321,14 @@ impl Editor {
         }
         let chord = chord_string(ks);
         let modal = self.evil_intercepts();
+        let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
         // Vim count prefix (`5G`, `3j`).
-        if modal
-            && self.pending_keys.is_empty()
-            && !ks.modifiers.control
-            && !ks.modifiers.alt
-            && !ks.modifiers.platform
-            && let Some(d) = chord.parse::<usize>().ok().filter(|&d| d < 10)
-            && (d != 0 || self.modal_count.is_some())
-        {
-            let n = self.modal_count.unwrap_or(0).saturating_mul(10) + d;
-            self.modal_count = Some(n.min(1_000_000_000));
-            self.status = format!("{n}").into();
-            cx.notify();
-            cx.stop_propagation();
+        if self.try_modal_count_digit(&chord, modal, plain, 1_000_000_000, cx) {
             return Handled::Yes;
         }
-        let pending = self.pending_keys.join(" ");
-        let sequence = if pending.is_empty() {
-            chord.clone()
-        } else {
-            format!("{pending} {chord}")
-        };
-        match self.grid_resolve(&sequence) {
-            GridKey::Bound(expr) => {
+        let (pending, sequence) = self.modal_sequence_for(&chord);
+        match self.resolve_modal_mode_key("grid-mode", &sequence) {
+            ModalModeKey::Bound(expr) => {
                 self.pending_keys.clear();
                 if self.grid_ui.echo.as_ref() != Some(&self.status) {
                     self.status = SharedString::default();
@@ -353,33 +337,25 @@ impl Editor {
                 cx.stop_propagation();
                 Handled::Yes
             }
-            GridKey::Prefix => {
-                self.pending_keys.push(chord);
-                self.status = format!("{}-", pretty_sequence(&sequence)).into();
-                cx.notify();
-                cx.stop_propagation();
+            ModalModeKey::Prefix => {
+                self.push_pending_prefix(chord, &sequence, cx);
                 Handled::Yes
             }
-            GridKey::Miss => {
+            ModalModeKey::Miss => {
                 // A modal leader sequence (`SPC f f`): the leader layer's.
-                if modal
-                    && !ks.modifiers.platform
-                    && !matches!(
-                        self.keymap.resolve_leader(None, &sequence),
-                        crate::mode::LeaderMatch::Miss
-                    )
-                {
+                if self.is_modal_leader_sequence(ks, &sequence, modal) {
                     return Handled::No;
                 }
                 // The global maps know this sequence (`C-x C-s` after the
                 // grid's own `C-x g` made `C-x` a shared prefix): theirs.
-                if self.keymap.resolve(&self.active.modes, &sequence).is_some()
-                    || self.keymap.is_prefix(&self.active.modes, &sequence)
-                {
+                if self.is_global_key_sequence(&sequence) {
                     return Handled::No;
                 }
-                let ours = !pending.is_empty() && self.grid_is_prefix(&pending);
-                let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
+                let ours = !pending.is_empty()
+                    && matches!(
+                        self.resolve_modal_mode_key("grid-mode", &pending),
+                        ModalModeKey::Prefix
+                    );
                 if ours || (pending.is_empty() && plain) {
                     // A dead grid sequence, or an unbound plain key: under
                     // Emacs bindings a printable key starts editing the cell
@@ -404,44 +380,11 @@ impl Editor {
         }
     }
 
-    /// Resolve against the active modal overlay, then the base `grid-mode` map.
-    fn grid_resolve(&self, sequence: &str) -> GridKey {
-        let overlay = self
-            .evil_intercepts()
-            .then(|| format!("{}:grid-mode", self.modal_collection_prefix()));
-        if let Some(km) = overlay.as_deref() {
-            if let Some(expr) = self.keymap.resolve_mode(km, sequence) {
-                return GridKey::Bound(expr.to_string());
-            }
-            if self.keymap.is_prefix_mode(km, sequence) {
-                return GridKey::Prefix;
-            }
-        }
-        if let Some(expr) = self.keymap.resolve_mode("grid-mode", sequence) {
-            return GridKey::Bound(expr.to_string());
-        }
-        if self.keymap.is_prefix_mode("grid-mode", sequence) {
-            return GridKey::Prefix;
-        }
-        GridKey::Miss
-    }
-
-    fn grid_is_prefix(&self, sequence: &str) -> bool {
-        matches!(self.grid_resolve(sequence), GridKey::Prefix)
-    }
-
     /// Run a bound grid expression under the pending count.
     fn grid_run(&mut self, expr: &str, cx: &mut Context<Self>) {
         let count = self.modal_count.take().unwrap_or(0);
-        let name = expr
-            .trim()
-            .trim_start_matches('(')
-            .trim_end_matches(')')
-            .split(char::is_whitespace)
-            .next()
-            .unwrap_or("")
-            .to_string();
-        let grid_cmd = GridCmd::from_name(&name);
+        let name = Self::expr_command_name(expr);
+        let grid_cmd = GridCmd::from_name(name);
         self.record_event(MacroEvent::Command(expr.to_string()));
         // An Emacs `C-u N` prefix: a flag for some commands, else a count.
         let prefix = self.uarg.pending.take();
@@ -601,26 +544,18 @@ impl Editor {
             return true;
         }
         // `C-u 5 ↓`: the argument ends here (see `key_grid`).
-        if self.uarg.reading {
-            self.uarg.pending = Some(super::prefix_arg_value(self.uarg.digits, self.uarg.cu));
-            self.reset_uarg();
-        }
-        let pending = self.pending_keys.join(" ");
-        let sequence = if pending.is_empty() {
-            key.to_string()
-        } else {
-            format!("{pending} {key}")
-        };
-        match self.grid_resolve(&sequence) {
-            GridKey::Bound(expr) => {
+        self.finish_pending_uarg();
+        let (_, sequence) = self.modal_sequence_for(key);
+        match self.resolve_modal_mode_key("grid-mode", &sequence) {
+            ModalModeKey::Bound(expr) => {
                 self.pending_keys.clear();
                 self.grid_run(&expr, cx);
             }
-            GridKey::Prefix => {
+            ModalModeKey::Prefix => {
                 self.pending_keys.push(key.to_string());
                 cx.notify();
             }
-            GridKey::Miss => {
+            ModalModeKey::Miss => {
                 self.pending_keys.clear();
                 self.modal_count = None;
             }
@@ -1128,13 +1063,6 @@ impl Editor {
         cx.notify();
         true
     }
-}
-
-/// Result of resolving a key sequence against the grid keymaps.
-enum GridKey {
-    Bound(String),
-    Prefix,
-    Miss,
 }
 
 /// Whole rows or whole columns: the selection kind of a line along `axis`.

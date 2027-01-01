@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::{Context, Keystroke, MouseButton, Pixels, Point, SharedString};
 
-use super::input::Handled;
+use super::input::{Handled, ModalModeKey};
 use super::*;
 use crate::hexview::cmd::{HexCmd, HexOp};
 use crate::hexview::view::{GROUPS, WIDTHS};
@@ -487,13 +487,6 @@ pub(super) fn type_text(h: &mut HexDoc, text: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// Result of resolving a key sequence against the hex keymaps.
-enum HexKey {
-    Bound(String),
-    Prefix,
-    Miss,
 }
 
 impl Editor {
@@ -1086,49 +1079,25 @@ impl Editor {
             return Handled::Yes;
         }
         // Vim count prefix (`5l`, `3j`).
-        if modal
-            && self.pending_keys.is_empty()
-            && plain
-            && let Some(d) = chord.parse::<usize>().ok().filter(|&d| d < 10)
-            && (d != 0 || self.modal_count.is_some())
-        {
-            let n = self.modal_count.unwrap_or(0).saturating_mul(10) + d;
-            self.modal_count = Some(n.min(10_000));
-            self.status = format!("{n}").into();
-            cx.notify();
-            cx.stop_propagation();
+        if self.try_modal_count_digit(&chord, modal, plain, 10_000, cx) {
             return Handled::Yes;
         }
-        let pending = self.pending_keys.join(" ");
-        let sequence = if pending.is_empty() {
-            chord.clone()
-        } else {
-            format!("{pending} {chord}")
-        };
-        match self.hex_resolve(&sequence) {
-            HexKey::Bound(expr) => {
+        let (pending, sequence) = self.modal_sequence_for(&chord);
+        match self.resolve_modal_mode_key("hex-mode", &sequence) {
+            ModalModeKey::Bound(expr) => {
                 self.pending_keys.clear();
                 self.status = SharedString::default();
                 self.hex_run(&expr, cx);
                 cx.stop_propagation();
                 Handled::Yes
             }
-            HexKey::Prefix => {
-                self.pending_keys.push(chord);
-                self.status = format!("{}-", pretty_sequence(&sequence)).into();
-                cx.notify();
-                cx.stop_propagation();
+            ModalModeKey::Prefix => {
+                self.push_pending_prefix(chord, &sequence, cx);
                 Handled::Yes
             }
-            HexKey::Miss => {
+            ModalModeKey::Miss => {
                 // A modal leader sequence (`SPC f f`): the leader layer's.
-                if modal
-                    && !ks.modifiers.platform
-                    && !matches!(
-                        self.keymap.resolve_leader(None, &sequence),
-                        crate::mode::LeaderMatch::Miss
-                    )
-                {
+                if self.is_modal_leader_sequence(ks, &sequence, modal) {
                     return Handled::No;
                 }
                 // Under evil/helix, a Ctrl/Alt sequence the hex maps don't
@@ -1151,21 +1120,19 @@ impl Editor {
                         return Handled::Yes;
                     }
                     if self.keymap.is_prefix_mode(km, &sequence) {
-                        self.pending_keys.push(chord);
-                        self.status = format!("{}-", pretty_sequence(&sequence)).into();
-                        cx.notify();
-                        cx.stop_propagation();
+                        self.push_pending_prefix(chord, &sequence, cx);
                         return Handled::Yes;
                     }
                 }
                 // The global maps know it (`C-x C-s`, `M-x`): theirs.
-                if self.keymap.resolve(&self.active.modes, &sequence).is_some()
-                    || self.keymap.is_prefix(&self.active.modes, &sequence)
-                {
+                if self.is_global_key_sequence(&sequence) {
                     return Handled::No;
                 }
-                let ours =
-                    !pending.is_empty() && matches!(self.hex_resolve(&pending), HexKey::Prefix);
+                let ours = !pending.is_empty()
+                    && matches!(
+                        self.resolve_modal_mode_key("hex-mode", &pending),
+                        ModalModeKey::Prefix
+                    );
                 if ours || (pending.is_empty() && plain) {
                     // A dead hex sequence or an unbound plain key: swallowed,
                     // never inserted into the (empty) rope.
@@ -1183,22 +1150,6 @@ impl Editor {
         }
     }
 
-    /// Resolve against the active modal overlay, then the base `hex-mode` map.
-    fn hex_resolve(&self, sequence: &str) -> HexKey {
-        let overlay = self
-            .evil_intercepts()
-            .then(|| format!("{}:hex-mode", self.modal_collection_prefix()));
-        for km in overlay.as_deref().into_iter().chain(["hex-mode"]) {
-            if let Some(expr) = self.keymap.resolve_mode(km, sequence) {
-                return HexKey::Bound(expr.to_string());
-            }
-            if self.keymap.is_prefix_mode(km, sequence) {
-                return HexKey::Prefix;
-            }
-        }
-        HexKey::Miss
-    }
-
     /// Run a bound expression under the pending count (`5 l`, `C-u 8 C-f`).
     fn hex_run(&mut self, expr: &str, cx: &mut Context<Self>) {
         let count = self.modal_count.take().unwrap_or(0);
@@ -1206,14 +1157,7 @@ impl Editor {
             Some(n) if count == 0 => n.max(1) as usize,
             _ => count,
         };
-        let name = expr
-            .trim()
-            .trim_start_matches('(')
-            .trim_end_matches(')')
-            .split(char::is_whitespace)
-            .next()
-            .unwrap_or("")
-            .to_string();
+        let name = Self::expr_command_name(expr).to_string();
         self.record_event(MacroEvent::Command(expr.to_string()));
         match HexCmd::from_name(&name) {
             Some(cmd) => self.hex_command(cmd, count.max(1), cx),
@@ -1232,26 +1176,18 @@ impl Editor {
         if !self.hex_active() {
             return false;
         }
-        if self.uarg.reading {
-            self.uarg.pending = Some(super::prefix_arg_value(self.uarg.digits, self.uarg.cu));
-            self.reset_uarg();
-        }
-        let pending = self.pending_keys.join(" ");
-        let sequence = if pending.is_empty() {
-            key.to_string()
-        } else {
-            format!("{pending} {key}")
-        };
-        match self.hex_resolve(&sequence) {
-            HexKey::Bound(expr) => {
+        self.finish_pending_uarg();
+        let (_, sequence) = self.modal_sequence_for(key);
+        match self.resolve_modal_mode_key("hex-mode", &sequence) {
+            ModalModeKey::Bound(expr) => {
                 self.pending_keys.clear();
                 self.hex_run(&expr, cx);
             }
-            HexKey::Prefix => {
+            ModalModeKey::Prefix => {
                 self.pending_keys.push(key.to_string());
                 cx.notify();
             }
-            HexKey::Miss => {
+            ModalModeKey::Miss => {
                 // A global binding of the key (`C-x <left>`) still works.
                 if self.keymap.resolve(&self.active.modes, &sequence).is_some() {
                     return false;
