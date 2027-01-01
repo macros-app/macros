@@ -184,9 +184,10 @@
 ;; Recompute the project on every file visit (find-file-hook) and show its name,
 ;; plus the git branch ("git:main") when the file is inside a git work tree.
 (define (projectile-update-modeline)
-  (let ((root (project-root (buffer-directory))))
+  (let* ((dir (buffer-directory))
+         (root (project-root dir)))
     (set-mode-line-slot "project" (if root (basename root) ""))
-    (set-mode-line-slot "git" (gix-branch (buffer-directory)))))
+    (set-mode-line-slot "git" (if (file-remote? dir) "" (gix-branch dir)))))
 
 (add-hook "find-file-hook" "projectile-update-modeline")
 (add-hook "find-file-hook" "projectile-track")

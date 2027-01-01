@@ -654,17 +654,22 @@
 ;; back to the nearest build marker. A git worktree/submodule (`.git` file)
 ;; stops the walk, so it never resolves to the enclosing checkout. #f outside
 ;; any project.
+;; Remote (`/ssh:…`) paths skip the walk: probing every project marker on every
+;; ancestor directory would issue dozens of synchronous ssh round-trips inside
+;; `find-file-hook` / `buffer-switch-hook`.
 (define (project-root-walk dir)
-  (let loop ((d dir) (vcs-root #f) (nearest #f))
-    (if (equal? d "")
-        (or vcs-root nearest)
-        (let* ((vcs-root* (if (project-has-marker? d *vcs-markers*) d vcs-root))
-               (nearest*  (if (and (not nearest) (project-has-marker? d *project-markers*))
-                              d nearest))
-               (parent (parent-directory d)))
-          (if (or (equal? parent d) (git-link-root? d))
-              (or vcs-root* nearest*)
-              (loop parent vcs-root* nearest*))))))
+  (if (or (equal? dir "") (file-remote? dir))
+      #f
+      (let loop ((d dir) (vcs-root #f) (nearest #f))
+        (if (equal? d "")
+            (or vcs-root nearest)
+            (let* ((vcs-root* (if (project-has-marker? d *vcs-markers*) d vcs-root))
+                   (nearest*  (if (and (not nearest) (project-has-marker? d *project-markers*))
+                                  d nearest))
+                   (parent (parent-directory d)))
+              (if (or (equal? parent d) (git-link-root? d))
+                  (or vcs-root* nearest*)
+                  (loop parent vcs-root* nearest*)))))))
 
 ;; Cached resolution; remembers each root for switch-project.
 (define (project-root dir)

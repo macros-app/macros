@@ -24,10 +24,10 @@
 //!
 //! **Off the UI thread, cancellable.** Callers run these blocking functions on
 //! a background thread (see [`spawn`]) or the Scheme engine thread. `C-g`
-//! calls [`cancel_all`], which kills every ssh still running; the operation
-//! then fails as [`io::ErrorKind::Interrupted`]. While a host has no live
-//! master connection, "Connecting to host…" is published to every editor
-//! window ([`subscribe`]).
+//! calls [`cancel`], which kills every ssh still running for that editor's
+//! [`RemoteScope`]; the operation then fails as [`io::ErrorKind::Interrupted`].
+//! While a host has no live master connection, "Connecting to host…" is
+//! published to that editor's status channel ([`subscribe`]).
 //!
 //! **Saves keep the local guarantees** (see `crate::save`): the write lands in
 //! a temp file next to the target and is `mv`ed over it (keeping the mode;
@@ -56,7 +56,7 @@ use ssh::NEXT_OP;
 #[cfg(all(test, unix))]
 pub(crate) use ssh::TEST_HOST;
 use ssh::script_error;
-pub use ssh::{cancel_all, exec, report, spawn, subscribe};
+pub use ssh::{RemoteScope, cancel, exec, report, set_thread_scope, spawn, subscribe};
 #[cfg(test)]
 use ssh::{ssh_command, ssh_failure};
 
