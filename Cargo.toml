@@ -4,7 +4,7 @@ exclude = ["crates/scheme/fuzz", "crates/rustty/fuzz", "crates/sheets/fuzz", "cr
 
 [package]
 name = "macros"
-version = "0.7.8"
+version = "0.7.9"
 edition = "2024"
 default-run = "macros"
 description = "Macros — an Emacs-style GPUI editor scripted in R7RS Scheme"

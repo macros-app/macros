@@ -37,7 +37,9 @@ export default function Home() {
               <p className={s.heroLead}>
                 Macros is an Emacs-inspired workspace built on a modern,
                 GPU-rendered stack with native buffers for code, spreadsheets,
-                prose, hex, and terminals. A live-patchable plugin system and
+                prose, hex, and terminals. An integrated buffer multiplexer
+                syncs every buffer live across machines over Tailscale or HTTPS,
+                even from a headless daemon. A live-patchable plugin system and
                 built-in MCP server let AI build interactive applications and
                 dashboards right inside the editor, ready to share through Git.
               </p>

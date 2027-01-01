@@ -7,6 +7,17 @@ import s from "./home.module.css";
 
 type BufferKey = "spreadsheets" | "writer" | "hex" | "terminal";
 
+type WipeConfig = {
+  leftLabel: string;
+  rightLabel: string;
+  ariaLabel: string;
+  keyHint: string;
+  rawLightSrc: string;
+  rawDarkSrc: string;
+  rawAlt: string;
+  overAlt: string;
+};
+
 type NativeBuffer = {
   key: BufferKey;
   title: string;
@@ -18,6 +29,7 @@ type NativeBuffer = {
   alt: string;
   docHref?: string;
   docLabel?: string;
+  wipe?: WipeConfig;
 };
 
 const BUFFERS: NativeBuffer[] = [
@@ -32,16 +44,36 @@ const BUFFERS: NativeBuffer[] = [
     alt: "Macros spreadsheet buffer showing a formatted grid with calculated formulas.",
     docHref: "/docs/grid",
     docLabel: "Spreadsheet docs",
+    wipe: {
+      leftLabel: "Grid",
+      rightLabel: "Raw CSV",
+      ariaLabel: "Compare spreadsheet grid view with raw CSV text",
+      keyHint: "C-c C-t",
+      rawLightSrc: "/screenshots/grid-raw-light.png",
+      rawDarkSrc: "/screenshots/grid-raw.png",
+      rawAlt: "orders.csv shown as raw comma-separated text",
+      overAlt: "orders.csv shown as a formatted spreadsheet grid",
+    },
   },
   {
     key: "writer",
     title: "Writer",
     meta: "prose-mode · .md",
-    body: "A distraction-free prose buffer for blog posts and long-form chapters. It includes frontmatter cards, a live outline sidebar, clean Markdown rendering without raw syntax clutter, spell checking, and Tree-sitter fenced code blocks.",
-    caption: "essay.md · native Writer prose buffer",
+    body: "A distraction-free prose buffer for blog posts and long-form chapters. It includes frontmatter cards, a live outline sidebar, clean Markdown rendering without raw syntax clutter, spell checking, Tree-sitter fenced code blocks, and instant toggling back to raw Markdown. Drag the divider to compare both views.",
+    caption: "essay.md · drag to compare Prose & Markdown",
     lightSrc: "/screenshots/home-writer-light.png",
     darkSrc: "/screenshots/home-writer-dark.png",
     alt: "Macros Writer buffer displaying a Markdown essay with a frontmatter card, outline sidebar, inline formatting, and a syntax-highlighted Rust code block.",
+    wipe: {
+      leftLabel: "Prose",
+      rightLabel: "Markdown",
+      ariaLabel: "Compare Writer prose view with raw Markdown text",
+      keyHint: "C-c C-t",
+      rawLightSrc: "/screenshots/home-writer-raw-light.png",
+      rawDarkSrc: "/screenshots/home-writer-raw-dark.png",
+      rawAlt: "essay.md shown as raw Markdown text with YAML frontmatter and syntax highlighting",
+      overAlt: "essay.md shown as a rendered Writer prose buffer",
+    },
   },
   {
     key: "hex",
@@ -102,14 +134,12 @@ export function NativeBuffersSection() {
 
   const active = BUFFERS.find((b) => b.key === activeKey) ?? BUFFERS[0];
   const src = theme === "dark" ? active.darkSrc : active.lightSrc;
-  const gridSrc =
-    theme === "dark"
-      ? "/screenshots/grid-overview.png"
-      : "/screenshots/grid-overview-light.png";
-  const rawSrc =
-    theme === "dark"
-      ? "/screenshots/grid-raw.png"
-      : "/screenshots/grid-raw-light.png";
+  const wipe = active.wipe;
+  const wipeRawSrc = wipe
+    ? theme === "dark"
+      ? wipe.rawDarkSrc
+      : wipe.rawLightSrc
+    : undefined;
 
   function updateFromClientX(clientX: number) {
     const el = stageRef.current;
@@ -155,7 +185,13 @@ export function NativeBuffersSection() {
                   role="tab"
                   aria-selected={isActive}
                   className={`${s.capRow} ${isActive ? s.capRowActive : ""}`}
-                  onClick={() => setActiveKey(buf.key)}
+                  onClick={() => {
+                    setActiveKey(buf.key);
+                    if (buf.wipe) {
+                      setAnimate(false);
+                      setPct(62);
+                    }
+                  }}
                 >
                   <div className={s.capHead}>
                     <span className={s.capTitle}>{buf.title}</span>
@@ -169,13 +205,13 @@ export function NativeBuffersSection() {
 
           <div className={s.shotSticky}>
             <div className={s.shotBleed}>
-              {activeKey === "spreadsheets" ? (
+              {wipe && wipeRawSrc ? (
                 <div
                   ref={stageRef}
                   className={s.wipeStage}
                   role="slider"
                   tabIndex={0}
-                  aria-label="Compare spreadsheet grid view with raw CSV text"
+                  aria-label={wipe.ariaLabel}
                   aria-valuemin={4}
                   aria-valuemax={96}
                   aria-valuenow={Math.round(pct)}
@@ -208,9 +244,10 @@ export function NativeBuffersSection() {
                   }}
                 >
                   <img
+                    key={wipeRawSrc}
                     className={s.wipeBase}
-                    src={rawSrc}
-                    alt="orders.csv shown as raw comma-separated text"
+                    src={wipeRawSrc}
+                    alt={wipe.rawAlt}
                     width={900}
                     height={641}
                   />
@@ -224,8 +261,9 @@ export function NativeBuffersSection() {
                     }}
                   >
                     <img
-                      src={gridSrc}
-                      alt="orders.csv shown as a formatted spreadsheet grid"
+                      key={src}
+                      src={src}
+                      alt={wipe.overAlt}
                       width={900}
                       height={641}
                     />
@@ -243,8 +281,12 @@ export function NativeBuffersSection() {
                       ↔
                     </div>
                   </div>
-                  <span className={`${s.wipeTag} ${s.wipeTagLeft}`}>Grid</span>
-                  <span className={`${s.wipeTag} ${s.wipeTagRight}`}>Raw CSV</span>
+                  <span className={`${s.wipeTag} ${s.wipeTagLeft}`}>
+                    {wipe.leftLabel}
+                  </span>
+                  <span className={`${s.wipeTag} ${s.wipeTagRight}`}>
+                    {wipe.rightLabel}
+                  </span>
                 </div>
               ) : (
                 <div className={s.shotFrame}>
@@ -272,14 +314,14 @@ export function NativeBuffersSection() {
                   ) : null}
                 </span>
                 <div className={s.shotFooterActions}>
-                  {activeKey === "spreadsheets" ? (
+                  {wipe ? (
                     <button
                       type="button"
                       className={s.keyTriggerSm}
                       onClick={toggleWipe}
                     >
-                      <kbd>C-c C-t</kbd>
-                      <span>{pct > 50 ? "Raw CSV" : "Grid"}</span>
+                      <kbd>{wipe.keyHint}</kbd>
+                      <span>{pct > 50 ? wipe.rightLabel : wipe.leftLabel}</span>
                     </button>
                   ) : null}
                   <ThemeToggle />
