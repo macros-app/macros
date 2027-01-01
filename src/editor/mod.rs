@@ -3634,8 +3634,25 @@ mod tests {
             language_for_path(Path::new("build.ps1")),
             Some("powershell")
         );
+        assert_eq!(language_for_path(Path::new("App.swift")), Some("swift"));
+        assert_eq!(language_for_path(Path::new("Program.cs")), Some("csharp"));
+        assert_eq!(language_for_path(Path::new("Main.kt")), Some("kotlin"));
+        assert_eq!(language_for_path(Path::new("index.php")), Some("php"));
+        assert_eq!(language_for_path(Path::new("flake.nix")), Some("nix"));
+        assert_eq!(
+            language_for_path(Path::new("Dockerfile")),
+            Some("dockerfile")
+        );
+        assert_eq!(language_for_path(Path::new("Makefile")), Some("makefile"));
+        assert_eq!(language_for_path(Path::new("config.xml")), Some("xml"));
+        assert_eq!(
+            language_for_path(Path::new("service.proto")),
+            Some("protobuf")
+        );
+        assert_eq!(language_for_path(Path::new("main.tf")), Some("hcl"));
+        assert_eq!(language_for_path(Path::new("config.fish")), Some("fish"));
         assert_eq!(language_for_path(Path::new("notes.txt")), None);
-        assert_eq!(language_for_path(Path::new("Makefile")), None);
+        assert_eq!(language_for_path(Path::new("README")), None);
     }
 
     #[test]
