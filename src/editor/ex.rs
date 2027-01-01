@@ -972,6 +972,9 @@ impl Editor {
 
     /// `:[range]d [x] [count]` — delete lines (linewise, into register x).
     fn ex_delete(&mut self, line: &ExLine, cx: &mut Context<Self>) -> Result<(), ExError> {
+        if self.refuse_read_only(cx) {
+            return Ok(());
+        }
         let cur = self.ex_cur_line();
         let (s, e) = self.ex_resolve_range(line.range.as_ref(), (cur, cur))?;
         let (reg, count) = Self::ex_reg_count(&line.arg);
@@ -1013,8 +1016,11 @@ impl Editor {
         &mut self,
         line: &ExLine,
         mv: bool,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Result<(), ExError> {
+        if self.refuse_read_only(cx) {
+            return Ok(());
+        }
         let cur = self.ex_cur_line();
         let (s, e) = self.ex_resolve_range(line.range.as_ref(), (cur, cur))?;
         let (addr, _) = parse_addr(line.arg.trim()).ok_or(ExError::InvalidAddress)?;
@@ -1072,7 +1078,10 @@ impl Editor {
     }
 
     /// `:[range]j[!] [count]` — join lines (default: this and the next).
-    fn ex_join(&mut self, line: &ExLine, _cx: &mut Context<Self>) -> Result<(), ExError> {
+    fn ex_join(&mut self, line: &ExLine, cx: &mut Context<Self>) -> Result<(), ExError> {
+        if self.refuse_read_only(cx) {
+            return Ok(());
+        }
         let cur = self.ex_cur_line();
         let (mut s, mut e) = self.ex_resolve_range(line.range.as_ref(), (cur, cur))?;
         if let Ok(n) = line.arg.trim().parse::<i64>() {
@@ -1094,6 +1103,9 @@ impl Editor {
 
     /// `:[range]>` / `:[range]<<` … — shift lines (one step per `>`).
     fn ex_shift(&mut self, line: &ExLine, cx: &mut Context<Self>) -> Result<(), ExError> {
+        if self.refuse_read_only(cx) {
+            return Ok(());
+        }
         let cur = self.ex_cur_line();
         let (s, e) = self.ex_resolve_range(line.range.as_ref(), (cur, cur))?;
         let (s, e) = self.ex_apply_count(s, e, line.arg.trim().parse().ok());
@@ -1109,7 +1121,10 @@ impl Editor {
     }
 
     /// `:[range]sort[!] [i][n][u]` (default: every line).
-    fn ex_sort(&mut self, line: &ExLine, _cx: &mut Context<Self>) -> Result<(), ExError> {
+    fn ex_sort(&mut self, line: &ExLine, cx: &mut Context<Self>) -> Result<(), ExError> {
+        if self.refuse_read_only(cx) {
+            return Ok(());
+        }
         let last = self.ex_last_line();
         let (s, e) = self.ex_resolve_range(line.range.as_ref(), (1, last))?;
         let sorted = sort_lines(&self.ex_lines(s, e), &line.arg, line.bang);
@@ -1126,6 +1141,9 @@ impl Editor {
     /// `:[line]pu[!] [x]` — put register x (default: unnamed) as lines below
     /// (`!`: above) the line.
     fn ex_put(&mut self, line: &ExLine, cx: &mut Context<Self>) -> Result<(), ExError> {
+        if self.refuse_read_only(cx) {
+            return Ok(());
+        }
         let cur = self.ex_cur_line();
         let (_, l) = self.ex_resolve_range0(line.range.as_ref(), (cur, cur))?;
         let reg = line.arg.trim().chars().next().unwrap_or('"');
@@ -1219,6 +1237,9 @@ impl Editor {
         }
         if spec.flags.confirm {
             return self.ex_sub_confirm_start(s, e, &re, &rep, global, cx);
+        }
+        if self.refuse_read_only(cx) {
+            return Ok(());
         }
         let (new, n) = substitute_lines(&lines, &re, &rep, global);
         if n == 0 {
@@ -1854,6 +1875,44 @@ mod tests {
             e.switch_to_doc(make_document("t".into(), None, "c\r\nb\r\na\r\n"));
             e.run_ex_command("sort", cx);
             assert_eq!(e.active.buffer.full_text(), "a\r\nb\r\nc\r\n");
+        });
+    }
+
+    #[gpui::test]
+    fn mutating_ex_commands_refuse_read_only_buffers(cx: &mut gpui::TestAppContext) {
+        test_context(cx);
+        let editor = cx.new(Editor::new);
+        editor.update(cx, |e, cx| {
+            let orig = "c foo\na foo\nb foo\n";
+            e.switch_to_doc(make_document("ro.txt".into(), None, orig));
+            e.active.read_only = true;
+            e.kill_ring.clear();
+
+            for cmd in ["1,2d", "%s/foo/BAR/g", "sort", "1,2j", "1,2>", "1t2"] {
+                e.messages.clear();
+                e.run_ex_command(cmd, cx);
+                assert_eq!(
+                    e.active.buffer.full_text(),
+                    orig,
+                    ":{cmd} mutated read-only buffer"
+                );
+                assert!(
+                    e.messages.iter().any(|m| m.contains("read-only")),
+                    ":{cmd} should report read-only, got {:?}",
+                    e.messages.iter().collect::<Vec<_>>()
+                );
+            }
+            // `:1,2d` must not have clobbered the kill ring either.
+            assert!(e.kill_ring.is_empty());
+
+            // Read-only inspection (`:%s/foo//gn`) still counts matches.
+            e.messages.clear();
+            e.run_ex_command("%s/foo//gn", cx);
+            assert!(
+                e.messages.iter().any(|m| m.contains("3 matches")),
+                "expected 3 matches, got {:?}",
+                e.messages.iter().collect::<Vec<_>>()
+            );
         });
     }
 }

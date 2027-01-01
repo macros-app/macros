@@ -42,9 +42,7 @@
     (if b
         (org--insert-lines-after (car b) (list (string-append "  " entry)))
         (let* ((pb (org--property-drawer-bounds H))
-               (after (cond (pb (cdr pb))
-                            ((org--planning-line-index H) (org--planning-line-index H))
-                            (else H))))
+               (after (if pb (cdr pb) (org--planning-end H))))
           (org--insert-lines-after after (list "  :LOGBOOK:" (string-append "  " entry) "  :END:"))))))
 
 ;; The line index of an open clock (CLOCK: [start] with no end) anywhere, or #f.

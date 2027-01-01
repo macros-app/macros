@@ -2662,4 +2662,33 @@ mod search_replace_tests {
             format!("({inner_start} . {inner_end})")
         );
     }
+
+    #[test]
+    fn replace_and_query_replace_refuse_read_only_buffers() {
+        let (e, _rx) = ScriptEngine::new();
+        e.eval(include_str!("../../../scheme/core.scm")).unwrap();
+        e.eval(include_str!("../../../scheme/replace.scm")).unwrap();
+        e.set_snapshot(EditorSnapshot {
+            text: Rope::from_str("foo bar foo\n"),
+            read_only: true,
+            ..Default::default()
+        });
+        for expr in [
+            r#"(qr-replace-all-in "foo" "BAR" #f 0 12)"#,
+            r#"(qr-start "foo" "BAR" #f 0 12 #f #f #f)"#,
+        ] {
+            let cmds = e.eval(expr).unwrap().commands;
+            assert!(
+                !cmds
+                    .iter()
+                    .any(|c| matches!(c, EditorCommand::ReplaceRegion { .. })),
+                "{expr} must not queue ReplaceRegion on a read-only buffer: {cmds:?}"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, EditorCommand::Message(m) if m == "Buffer is read-only")),
+                "{expr} should echo 'Buffer is read-only': {cmds:?}"
+            );
+        }
+    }
 }
