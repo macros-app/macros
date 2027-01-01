@@ -2777,6 +2777,7 @@ impl Editor {
             text: self.active.buffer.rope().clone(),
             tick: self.active.buffer.tick(),
             narrow: self.active.narrow.as_ref().map(|r| (r.start, r.end)),
+            read_only: self.active.read_only,
             region,
             selections,
             props,
@@ -2904,6 +2905,7 @@ impl Editor {
             // O(1) copy-on-write clone of the rope, as in `publish_point`.
             text: doc.buffer.rope().clone(),
             tick: doc.buffer.tick(),
+            read_only: doc.read_only,
             locals: doc
                 .locals
                 .iter()

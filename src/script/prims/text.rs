@@ -58,6 +58,11 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
     }
     // Escape a string for literal use in a regexp (Emacs `regexp-quote`).
     reg.register_fn("regexp-quote", |s: String| -> String { regex::escape(&s) });
+    // `(string-width s)` → monospace display width of `s` in columns (wide
+    // emoji and CJK ideographs count as 2, combining marks as 0).
+    reg.register_fn("string-width", |s: String| -> usize {
+        unicode_width::UnicodeWidthStr::width(s.as_str())
+    });
     // `(fuzzy-match pattern candidates)` — rank `candidates` against `pattern`
     // with the same nucleo matcher Helm uses, best-match first; non-matches are
     // dropped. An empty pattern returns the list unchanged. Lets a Scheme-driven

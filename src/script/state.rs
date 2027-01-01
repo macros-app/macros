@@ -159,6 +159,9 @@ pub struct EditorSnapshot {
     /// The accessible byte range while the buffer is narrowed (`C-x n n`),
     /// for `point-min` / `point-max` and the searches; `None` when widened.
     pub narrow: Option<(usize, usize)>,
+    /// Whether the active buffer is read-only (`C-x C-q` or a special buffer),
+    /// for `(buffer-read-only?)`.
+    pub read_only: bool,
     /// Active minor-mode names, space-joined ("" when none) — the stack
     /// entries above the major plus any `:global` modes that are on. Scheme
     /// tests membership via

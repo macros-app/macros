@@ -23,7 +23,7 @@
   (let loop ((ps parsed) (m 1))
     (cond ((null? ps) m)
           ((car (car ps)) (loop (cdr ps) m))
-          (else (loop (cdr ps) (max m (string-length (org--cell (cdr (car ps)) c))))))))
+          (else (loop (cdr ps) (max m (string-width (org--cell (cdr (car ps)) c))))))))
 (define (org--col-widths parsed ncols)
   (let loop ((c 0) (acc '()))
     (if (>= c ncols) (reverse acc) (loop (+ c 1) (cons (org--col-width parsed c) acc)))))
@@ -396,10 +396,15 @@
       (else
        (let ((t (car ts)))
          (cond
-           ((equal? t "u-") (loop (cdr ts) (cons (- 0 (car stack)) (cdr stack))))
+           ((equal? t "u-")
+            (if (null? stack)
+                0
+                (loop (cdr ts) (cons (- 0 (car stack)) (cdr stack)))))
            ((org--op-tok? t)
-            (let ((b (car stack)) (a (car (cdr stack))) (rest (cdr (cdr stack))))
-              (loop (cdr ts) (cons (org--apply-op t a b) rest))))
+            (if (or (null? stack) (null? (cdr stack)))
+                0
+                (let ((b (car stack)) (a (car (cdr stack))) (rest (cdr (cdr stack))))
+                  (loop (cdr ts) (cons (org--apply-op t a b) rest)))))
            (else (loop (cdr ts) (cons (string->number t) stack)))))))))
 (define (org--eval-arith expr) (org--eval-rpn (org--to-rpn (org--tokenize expr))))
 
@@ -464,7 +469,7 @@
                  (else (loop (cdr ls) rows h1 h2))))
           (else (loop (cdr ls) (+ rows 1) h1 h2)))))
 ;; Substitute Calc vector aggregates `vsum(...)`, `vmean(...)`, `vmin(...)`,
-;; `vmax(...)` over `@R1$C1..@R2$C2`, `$C1..$C2`, or `@I..@II` ranges.
+;; `vmax(...)` over `@R1$C1..@R2$C2`, `@R1..@R2`, `$C1..$C2`, or `@I..@II` ranges.
 (define (org--subst-ranges grid curr col slice expr)
   (let ((pat "(vsum|vmean|vmin|vmax)\\([ \t]*([^)]*)[ \t]*\\)"))
     (let loop ((s expr) (acc ""))
@@ -474,6 +479,7 @@
                    (whole (car c)) (fn (nth c 1)) (arg (string-trim (nth c 2)))
                    (before (byte-take s m)) (after (byte-drop s (+ m (utf8-length whole))))
                    (rc (regexp-captures "^@([0-9]+)\\$([0-9]+)\\.\\.@([0-9]+)\\$([0-9]+)$" arg))
+                   (rr (regexp-captures "^@([0-9]+)\\.\\.@([0-9]+)$" arg))
                    (cc (regexp-captures "^\\$([0-9]+)\\.\\.\\$([0-9]+)$" arg))
                    (hc (regexp-captures "^@I\\.\\.@II$" arg))
                    (vals (cond ((not (null? rc))
@@ -482,6 +488,10 @@
                                                  (string->number (nth rc 2))
                                                  (string->number (nth rc 3))
                                                  (string->number (nth rc 4))))
+                               ((and (not (null? rr)) col)
+                                (org--range-nums grid
+                                                 (string->number (nth rr 1)) col
+                                                 (string->number (nth rr 2)) col))
                                ((not (null? cc))
                                 (org--range-nums grid curr (string->number (nth cc 1))
                                                  curr (string->number (nth cc 2))))

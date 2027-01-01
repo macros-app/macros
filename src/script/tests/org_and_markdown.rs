@@ -1612,4 +1612,80 @@ mod scheme_audit_fixes {
             );
         }
     }
+
+    #[test]
+    fn org_table_row_range_wide_align_malformed_formula_and_ordered_checkbox() {
+        // 1. Same-column row range `@2..@3` in #+TBLFM: vsum(@2..@3).
+        let tbl = "\
+| Item | Price | Qty | Total |
+|------+-------+-----+-------|
+| Apple | 2.5 | 3 | 0 |
+| Cafe | 10 | 2 | 0 |
+| Sum | | | 0 |
+#+TBLFM: $4=$2*$3::@4$4=vsum(@2..@3)
+";
+        let e = engine_at("t.org", "/tmp/t.org", tbl, 2, 0);
+        let cmds = e.eval("(org-table-recalculate)").unwrap().commands;
+        let out = cmds
+            .iter()
+            .find_map(|c| match c {
+                EditorCommand::ReplaceRegion { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("ReplaceRegion from org-table-recalculate");
+        assert!(out.contains("7.5"), "missing row 1 total: {out}");
+        assert!(out.contains("20"), "missing row 2 total: {out}");
+        assert!(out.contains("27.5"), "missing vsum(@2..@3) total: {out}");
+
+        // 2. Malformed formulas (`$2=1+`, `$2=-`) do not crash org--eval-rpn.
+        let bad = "| A | B |\n|---+---|\n| 1 | 2 |\n#+TBLFM: $2=1+::$1=-\n";
+        let e = engine_at("bad.org", "/tmp/bad.org", bad, 2, 0);
+        let res = e.eval("(org-table-recalculate)").unwrap();
+        assert!(
+            res.commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::ReplaceRegion { .. })),
+            "expected table replacement for malformed formula: {:?}",
+            res.commands
+        );
+
+        // 3. Wide emoji/CJK cells align to display width (rocket = 2 columns).
+        let wide = "| Name | Emoji |\n|---+---|\n| a | 🚀 |\n| long | 中文 |\n";
+        let e = engine_at("w.org", "/tmp/w.org", wide, 2, 0);
+        let cmds = e.eval("(org-table-align)").unwrap().commands;
+        let aligned = cmds
+            .iter()
+            .find_map(|c| match c {
+                EditorCommand::ReplaceRegion { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("ReplaceRegion from org-table-align");
+        // "Emoji" is width 5; "🚀" (width 2) pads 3 spaces + 1 cell-margin space = 4,
+        // and "中文" (width 4) pads 1 space + 1 cell-margin space = 2.
+        assert!(
+            aligned.contains("| 🚀    |"),
+            "misaligned emoji cell:\n{aligned}"
+        );
+        assert!(
+            aligned.contains("| 中文  |"),
+            "misaligned CJK cell:\n{aligned}"
+        );
+
+        // 4. Ordered list checkboxes (`1. [ ]`, `2) [X]`) toggle cleanly.
+        let list = "1. [ ] first\n2) [X] second\n";
+        let e = engine_at("cb.org", "/tmp/cb.org", list, 2, 0);
+        let res = e.eval("(org-toggle-checkbox)").unwrap();
+        assert_eq!(res.value.as_deref(), Some("#t"));
+        assert!(res.commands.iter().any(|c| matches!(
+            c,
+            EditorCommand::ReplaceRegion { text, .. } if text == "1. [X] first"
+        )));
+        let e = engine_at("cb.org", "/tmp/cb.org", list, 15, 1);
+        let res = e.eval("(org-toggle-checkbox)").unwrap();
+        assert_eq!(res.value.as_deref(), Some("#t"));
+        assert!(res.commands.iter().any(|c| matches!(
+            c,
+            EditorCommand::ReplaceRegion { text, .. } if text == "2) [ ] second"
+        )));
+    }
 }
