@@ -24,9 +24,9 @@ use std::rc::Rc;
 
 use gpui::Context;
 
-use super::grid::{GridDoc, SHEET, bytes_hash};
-use super::grid_xlsx::{Book, BookStore, SheetData};
-use super::{Editor, MinibufferPurpose};
+use super::super::{Editor, MinibufferPurpose};
+use super::xlsx::{Book, BookStore, SheetData};
+use super::{GridDoc, SHEET, bytes_hash};
 use sheets::formula::ast::Expr;
 use sheets::formula::engine::{display_text, is_formula, store_formula};
 use sheets::formula::{parse, print, refs};
@@ -35,7 +35,7 @@ use sheets::grid::model::Workbook;
 /// A cell a sheet operation rewrote outside the buffer its undo step lives
 /// in: in an open sheet buffer, or in the store's copy of a sheet.
 #[derive(Clone, Debug)]
-pub(super) struct Fixup {
+pub(in crate::editor) struct Fixup {
     /// In the store (`true`) or in the sheet's open buffer.
     store: bool,
     /// The sheet's name, lower case.
@@ -48,7 +48,7 @@ pub(super) struct Fixup {
 
 /// One sheet operation, as its undo step remembers it.
 #[derive(Clone, Debug)]
-pub(super) enum SheetStep {
+pub(in crate::editor) enum SheetStep {
     /// Sheet `name` was added at `index`; `data` is what it held when the
     /// add was undone (put back by a redo).
     Add {
@@ -107,7 +107,7 @@ fn valid_name(name: &str, names: &[String], except: Option<usize>) -> Result<Str
 }
 
 /// The first of Sheet2, Sheet3, … that `names` doesn't use.
-pub(super) fn next_sheet_name(names: &[String]) -> String {
+pub(in crate::editor) fn next_sheet_name(names: &[String]) -> String {
     (names.len().max(1) + 1..)
         .map(|n| format!("Sheet{n}"))
         .find(|n| valid_name(n, names, None).is_ok())
@@ -156,7 +156,7 @@ fn data_rewrites(
 
 impl GridDoc {
     /// The name of the sheet this buffer shows (`""` for a lone CSV).
-    pub(super) fn sheet_name_shown(&self) -> &str {
+    pub(in crate::editor) fn sheet_name_shown(&self) -> &str {
         self.xlsx
             .sheets
             .get(self.xlsx.sheet)
@@ -183,12 +183,12 @@ impl GridDoc {
 
 impl Editor {
     /// The workbook the active grid belongs to, if it has a store.
-    pub(super) fn active_book(&self) -> Option<Book> {
+    pub(in crate::editor) fn active_book(&self) -> Option<Book> {
         self.active.grid.as_deref()?.xlsx.book.clone()
     }
 
     /// The open buffers showing sheets of `book` (`None`: the active one).
-    pub(super) fn book_slots(&self, book: &Book) -> Vec<Option<usize>> {
+    pub(in crate::editor) fn book_slots(&self, book: &Book) -> Vec<Option<usize>> {
         std::iter::once(None)
             .chain((0..self.inactive.len()).map(Some))
             .filter(|&s| {
@@ -255,7 +255,7 @@ impl Editor {
 
     /// Copy every open sheet of `book` into its store, so it can be written
     /// (or a sheet reopened) as the buffers hold it now.
-    pub(super) fn grid_flush_book(&mut self, book: &Book) {
+    pub(in crate::editor) fn grid_flush_book(&mut self, book: &Book) {
         for s in self.book_slots(book) {
             if let Some(g) = self.doc_at(s).grid.as_deref() {
                 let name = g.sheet_name_shown().to_lowercase();
@@ -296,7 +296,12 @@ impl Editor {
     /// buffer when it's the first sheet and no buffer visits the file,
     /// otherwise `report.xlsx<Costs>`, which visits no file (saving it saves
     /// the workbook).
-    pub(super) fn grid_install_sheet(&mut self, book: &Book, index: usize, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_install_sheet(
+        &mut self,
+        book: &Book,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
         let slots = self.book_slots(book);
         let (lossy, hash) = slots
             .iter()
@@ -387,7 +392,11 @@ impl Editor {
     /// buffers but not in a buffer of its own: show its first sheet from
     /// what those buffers hold (not the file), so they stay one workbook.
     /// Returns whether it did.
-    pub(super) fn grid_open_live_book(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+    pub(in crate::editor) fn grid_open_live_book(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(book) = self.live_book_for(path) else {
             return false;
         };
@@ -414,7 +423,11 @@ impl Editor {
 
     /// Write every sheet of `book` to `path` and mark all its buffers saved.
     /// Returns the number of sheets written.
-    pub(super) fn grid_write_book(&mut self, book: &Book, path: &Path) -> std::io::Result<usize> {
+    pub(in crate::editor) fn grid_write_book(
+        &mut self,
+        book: &Book,
+        path: &Path,
+    ) -> std::io::Result<usize> {
         self.grid_flush_book(book);
         let slots = self.book_slots(book);
         if slots
@@ -452,7 +465,7 @@ impl Editor {
     /// `C-x C-s` in a sheet of a workbook with several sheets (or in a sheet
     /// buffer): save the whole workbook. One that came from a CSV asks where
     /// to save it as `.xlsx` first.
-    pub(super) fn grid_save_book(&mut self, book: &Book, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_save_book(&mut self, book: &Book, cx: &mut Context<Self>) {
         let Some(path) = book.borrow().path.clone() else {
             let label = self.book_label(book);
             let csv = self
@@ -508,7 +521,12 @@ impl Editor {
     /// a CSV, or a copy): write every sheet to `target`, which the workbook
     /// then saves to; the buffer that visited the old file visits it, and
     /// the sheet buffers are named after it.
-    pub(super) fn grid_save_book_as(&mut self, book: &Book, target: &Path, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_save_book_as(
+        &mut self,
+        book: &Book,
+        target: &Path,
+        cx: &mut Context<Self>,
+    ) {
         if let Err(err) = self.grid_write_book(book, target) {
             self.echo(format!("Save failed: {err}"), cx);
             return;
@@ -556,7 +574,7 @@ impl Editor {
     /// saving on quit): each once, whole. Returns what failed. With
     /// `check_disk`, a workbook changed on disk since it was read is not
     /// overwritten (it fails instead).
-    pub(super) fn grid_save_modified_books(&mut self, check_disk: bool) -> Vec<String> {
+    pub(in crate::editor) fn grid_save_modified_books(&mut self, check_disk: bool) -> Vec<String> {
         let mut books: Vec<Book> = Vec::new();
         for d in self.docs() {
             if let Some(book) = d.grid.as_deref().and_then(|g| g.xlsx.book.as_ref())
@@ -601,7 +619,7 @@ impl Editor {
 
     /// `grid-add-sheet`: add an empty sheet after the last, named `name` (or
     /// the next free SheetN), and show it.
-    pub(super) fn grid_add_sheet(&mut self, name: &str, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_add_sheet(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some(book) = self.ensure_book("grid-add-sheet", cx) else {
             return;
         };
@@ -633,7 +651,12 @@ impl Editor {
 
     /// `grid-rename-sheet`: rename sheet `from` (`""`: the one shown) to `to`,
     /// rewriting every reference to it.
-    pub(super) fn grid_rename_sheet(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_rename_sheet(
+        &mut self,
+        from: &str,
+        to: &str,
+        cx: &mut Context<Self>,
+    ) {
         let csv = self
             .active
             .grid
@@ -689,7 +712,7 @@ impl Editor {
 
     /// `grid-delete-sheet`: delete sheet `name` (`""`: the one shown); every
     /// reference to it becomes `#REF!`. The last sheet can't be deleted.
-    pub(super) fn grid_delete_sheet(&mut self, name: &str, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_delete_sheet(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some(book) = self.active_book() else {
             self.echo("grid-delete-sheet: this grid has only one sheet", cx);
             return;
@@ -756,7 +779,7 @@ impl Editor {
     }
 
     /// `grid-move-sheet`: move the sheet shown `by` places (negative: left).
-    pub(super) fn grid_move_sheet(&mut self, by: isize, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_move_sheet(&mut self, by: isize, cx: &mut Context<Self>) {
         let Some(book) = self.active_book() else {
             self.echo("grid-move-sheet: this grid has only one sheet", cx);
             return;
@@ -1050,7 +1073,7 @@ impl Editor {
 
     /// Carry out the sheet operations an undo or redo in the active buffer
     /// just replayed (its own cells already are).
-    pub(super) fn grid_sheet_replays(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_sheet_replays(&mut self, cx: &mut Context<Self>) {
         let Some(replays) = self
             .active
             .grid

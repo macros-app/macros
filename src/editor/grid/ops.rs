@@ -6,8 +6,8 @@
 
 use gpui::Context;
 
-use super::grid::{GridDoc, PasteMode, RowFilter, SHEET, YankState};
-use super::*;
+use super::super::*;
+use super::{GridDoc, PasteMode, RowFilter, SHEET, YankState};
 use sheets::formula::refs::Axis;
 use sheets::grid::cellfmt::{self, CellFmt, NumCode};
 use sheets::grid::cmd::GridCmd;
@@ -25,7 +25,7 @@ const MAX_FORMAT_CELLS: usize = 1_000_000;
 
 /// Which way a case command changes text.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum CaseOp {
+pub(in crate::editor) enum CaseOp {
     Upper,
     Lower,
     Capitalize,
@@ -54,7 +54,7 @@ fn capitalize(s: &str) -> String {
 
 /// The regex flag for smart case: case-insensitive (`(?i)`) unless the
 /// pattern has a capital.
-pub(super) fn smart_case(pattern: &str) -> &'static str {
+pub(in crate::editor) fn smart_case(pattern: &str) -> &'static str {
     if pattern.chars().any(char::is_uppercase) {
         ""
     } else {
@@ -65,7 +65,7 @@ pub(super) fn smart_case(pattern: &str) -> &'static str {
 /// A typed filter: `>10`, `<=5`, `=open`, `!=done`, `10..20`, `empty`,
 /// `!empty`, or else a regex (smart case: case-insensitive unless the
 /// pattern has a capital). Returns the test and a short label.
-pub(super) fn parse_filter(input: &str) -> Result<(RuleTest, String), String> {
+pub(in crate::editor) fn parse_filter(input: &str) -> Result<(RuleTest, String), String> {
     let t = input.trim();
     if t.is_empty() {
         return Err("nothing to filter by".into());
@@ -120,7 +120,7 @@ impl GridDoc {
     /// the rows it showed stay the ones shown. (Rows hidden by an earlier
     /// filter move through the window too, so positions alone would show
     /// the wrong ones.)
-    pub(super) fn follow_narrowing(&mut self, start: usize, perm: &[usize]) {
+    pub(in crate::editor) fn follow_narrowing(&mut self, start: usize, perm: &[usize]) {
         let mut new_of = vec![0; perm.len()];
         for (k, &old) in perm.iter().enumerate() {
             new_of[old - start] = start + k;
@@ -139,14 +139,14 @@ impl GridDoc {
     }
 
     /// Column `c`'s header name (row 1) when the sheet has a header.
-    pub(super) fn header_name(&self, c: usize) -> Option<&str> {
+    pub(in crate::editor) fn header_name(&self, c: usize) -> Option<&str> {
         (self.wb.header(SHEET) && c < self.used().1)
             .then(|| self.cell(0, c))
             .filter(|n| !n.trim().is_empty())
     }
 
     /// `C (price)` — a column as prompts name it.
-    pub(super) fn col_label(&self, c: usize) -> String {
+    pub(in crate::editor) fn col_label(&self, c: usize) -> String {
         match self.header_name(c) {
             Some(n) => format!("{} ({n})", col_name(c)),
             None => col_name(c),
@@ -156,7 +156,7 @@ impl GridDoc {
     /// A column named the way a person or script names one: a header name
     /// (ignoring case and surrounding space), a prompt label (`C (price)` or
     /// `price (C)`), or a letter. A header name wins over a letter.
-    pub(super) fn find_column(&self, name: &str) -> Option<usize> {
+    pub(in crate::editor) fn find_column(&self, name: &str) -> Option<usize> {
         let t = name.trim();
         let cols = self.used().1;
         let by_header = |t: &str| {
@@ -188,7 +188,10 @@ impl GridDoc {
     /// is deleted). Values compare as [`sheets::grid::dedup`] describes.
     /// Whole rows go, as one undo step: formulas and formatting follow as
     /// for a row delete. Returns the message for the echo area.
-    pub(super) fn remove_duplicates(&mut self, keys: Option<Vec<usize>>) -> Result<String, String> {
+    pub(in crate::editor) fn remove_duplicates(
+        &mut self,
+        keys: Option<Vec<usize>>,
+    ) -> Result<String, String> {
         let (rows, cols) = self.used();
         if rows == 0 || cols == 0 {
             return Err("Remove duplicates: the sheet is empty".into());
@@ -238,7 +241,7 @@ impl Editor {
     /// pastes: Paste Special). Text another app put on the clipboard since
     /// our last kill joins the kill ring first (Emacs's interprogram paste),
     /// so `M-y` can cycle back past it.
-    pub(super) fn grid_paste(&mut self, mode: PasteMode, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_paste(&mut self, mode: PasteMode, cx: &mut Context<Self>) {
         if let Some(clip) = cx.read_from_clipboard().and_then(|i| i.text())
             && !clip.is_empty()
             && self.kill_ring.last() != Some(&clip)
@@ -281,7 +284,7 @@ impl Editor {
 
     /// `M-y` right after a paste: replace it with the next older kill,
     /// pasted the same way.
-    pub(super) fn grid_yank_pop(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_yank_pop(&mut self, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -313,7 +316,7 @@ impl Editor {
     /// Replace the selected formulas (the cursor's, with no selection) with
     /// their current results, as one undo step — Excel's copy and paste
     /// values over the same cells.
-    pub(super) fn grid_formulas_to_values(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_formulas_to_values(&mut self, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -351,7 +354,7 @@ impl Editor {
     }
 
     /// `C-k`: kill the cells from the cursor to the row's last filled cell.
-    pub(super) fn grid_kill_to_row_end(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_kill_to_row_end(&mut self, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -384,7 +387,7 @@ impl Editor {
     /// `M-↑` / `M-↓`: move the cursor's row (or the selected rows) past the
     /// shown row above / below. Rows move as a permutation, so they stay
     /// byte-exact on save.
-    pub(super) fn grid_move_rows(&mut self, down: bool, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_move_rows(&mut self, down: bool, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -440,7 +443,7 @@ impl Editor {
 
     /// `M-←` / `M-→`: move the cursor's column (or the selected columns) one
     /// place left / right, carrying their widths along.
-    pub(super) fn grid_move_columns(&mut self, right: bool, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_move_columns(&mut self, right: bool, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -473,7 +476,7 @@ impl Editor {
     }
 
     /// `M-u` / `M-l` / `M-c` over the selected (shown) cells.
-    pub(super) fn grid_change_case(&mut self, op: CaseOp, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_change_case(&mut self, op: CaseOp, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -503,7 +506,7 @@ impl Editor {
     /// the nearest value above. Over a multi-row selection, fill every
     /// column of it down from its first values. `C-u` copies without
     /// incrementing.
-    pub(super) fn grid_copy_down(&mut self, plain: bool, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_copy_down(&mut self, plain: bool, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -535,7 +538,7 @@ impl Editor {
                     let f = g.source(last, c).to_string();
                     for &r in rows.iter().skip_while(|&&r| r <= last) {
                         let dr = r as isize - last as isize;
-                        edits.push((r, c, super::grid_formula::translated(&f, dr, 0)));
+                        edits.push((r, c, super::formula::translated(&f, dr, 0)));
                     }
                     continue;
                 }
@@ -566,7 +569,7 @@ impl Editor {
                     return;
                 };
                 let v = if g.is_formula_at(s, c) {
-                    super::grid_formula::translated(&g.source(s, c), r as isize - s as isize, 0)
+                    super::formula::translated(&g.source(s, c), r as isize - s as isize, 0)
                 } else {
                     let prev = above(g, s).map(|p| g.cell(p, c).to_string());
                     step(prev.as_deref(), g.cell(s, c), 1)
@@ -575,7 +578,7 @@ impl Editor {
             } else {
                 let below = g.view.rows.next_visible(r + 1);
                 let v = if g.is_formula_at(r, c) {
-                    super::grid_formula::translated(&cur, below as isize - r as isize, 0)
+                    super::formula::translated(&cur, below as isize - r as isize, 0)
                 } else {
                     let prev = above(g, r).map(|p| g.cell(p, c).to_string());
                     step(prev.as_deref(), &cur, 1)
@@ -595,7 +598,7 @@ impl Editor {
     /// relative references. A selection one row (column) deep — or the
     /// cursor cell — fills from the shown row above (column to the left).
     /// Rows a filter hides, hidden columns and the header row are skipped.
-    pub(super) fn grid_fill(&mut self, axis: Axis, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_fill(&mut self, axis: Axis, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -659,7 +662,7 @@ impl Editor {
             let cells: Vec<Pos> = targets.iter().map(|&t| at(t, j)).collect();
             for &(r, c) in &cells {
                 let v = if formula {
-                    super::grid_formula::translated(
+                    super::formula::translated(
                         &text,
                         r as isize - sr as isize,
                         c as isize - sc as isize,
@@ -694,7 +697,7 @@ impl Editor {
     /// a cell is being edited, else the cursor cell's. A formula's relative
     /// references move with each cell. Rows a filter hides and hidden
     /// columns are skipped; the cursor and selection stay.
-    pub(super) fn grid_fill_selection(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_fill_selection(&mut self, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -727,7 +730,7 @@ impl Editor {
         // references can move; anything else is written as typed.
         let formula = (text.len() > 1 && text.starts_with('='))
             .then(|| {
-                let stored = super::grid_formula::stored_input(&text);
+                let stored = super::formula::stored_input(&text);
                 sheets::formula::engine::input_text(&stored).into_owned()
             })
             .filter(|f| f.starts_with('='));
@@ -735,7 +738,7 @@ impl Editor {
             .iter()
             .map(|&(r, c)| {
                 let v = match &formula {
-                    Some(f) => super::grid_formula::translated(
+                    Some(f) => super::formula::translated(
                         f,
                         r as isize - sr as isize,
                         c as isize - sc as isize,
@@ -758,7 +761,7 @@ impl Editor {
     // --- Selection & view ------------------------------------------------------
 
     /// `C-x C-x`: swap the cursor with the selection's other corner.
-    pub(super) fn grid_exchange_anchor(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_exchange_anchor(&mut self, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -775,7 +778,7 @@ impl Editor {
 
     /// `C-l`: the cursor row to the middle of the window, then the top, then
     /// the bottom (Emacs `recenter-top-bottom`).
-    pub(super) fn grid_recenter(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_recenter(&mut self, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -799,7 +802,7 @@ impl Editor {
     }
 
     /// Hide the cursor's column (or the selected columns).
-    pub(super) fn grid_hide_columns(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_hide_columns(&mut self, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -821,7 +824,7 @@ impl Editor {
     }
 
     /// Show hidden columns: those inside the selection, or all of them.
-    pub(super) fn grid_show_columns(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_show_columns(&mut self, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -860,7 +863,7 @@ impl Editor {
     }
 
     /// `C-x n n`: show only the selected rows (plus the header).
-    pub(super) fn grid_narrow_to_selection(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_narrow_to_selection(&mut self, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref() else {
             return;
         };
@@ -877,7 +880,7 @@ impl Editor {
     }
 
     /// Prompt for a filter on the cursor's column.
-    pub(super) fn grid_filter_prompt(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_filter_prompt(&mut self, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref() else {
             return;
         };
@@ -889,7 +892,12 @@ impl Editor {
         self.open_minibuffer(&prompt, MinibufferPurpose::GridFilter(c), "", cx);
     }
 
-    pub(super) fn grid_filter_submit(&mut self, col: usize, input: &str, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_filter_submit(
+        &mut self,
+        col: usize,
+        input: &str,
+        cx: &mut Context<Self>,
+    ) {
         match parse_filter(input) {
             Ok((test, label)) => {
                 let label = format!("{}{label}", col_name(col));
@@ -900,7 +908,7 @@ impl Editor {
     }
 
     /// Show only rows whose cursor-column value equals the cursor cell's.
-    pub(super) fn grid_filter_by_value(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_filter_by_value(&mut self, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref() else {
             return;
         };
@@ -923,7 +931,7 @@ impl Editor {
     }
 
     /// `C-x n w`: drop every narrowing and filter.
-    pub(super) fn grid_widen(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_widen(&mut self, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -943,7 +951,7 @@ impl Editor {
     /// Complete the cursor cell (or the cell being edited) from the column's
     /// `grid-column-choices`, else from the values already in the column,
     /// most common first.
-    pub(super) fn grid_complete_cell(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_complete_cell(&mut self, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -979,7 +987,7 @@ impl Editor {
         self.grid_after(cx);
     }
 
-    pub(super) fn grid_complete_submit(
+    pub(in crate::editor) fn grid_complete_submit(
         &mut self,
         r: usize,
         c: usize,
@@ -993,7 +1001,7 @@ impl Editor {
     }
 
     /// Jump to a column by header name (or letter), with completion.
-    pub(super) fn grid_jump_to_column(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_jump_to_column(&mut self, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref() else {
             return;
         };
@@ -1009,7 +1017,7 @@ impl Editor {
         self.open_minibuffer("Column: ", MinibufferPurpose::GridColumn, "", cx);
     }
 
-    pub(super) fn grid_jump_submit(&mut self, input: &str, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_jump_submit(&mut self, input: &str, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -1055,7 +1063,7 @@ impl Editor {
     /// Copy the selection (the whole sheet when one cell is selected) as an
     /// org table, a Markdown table, or JSON — onto the kill ring and the
     /// clipboard. Filtered-out rows are left out.
-    pub(super) fn grid_copy_as(&mut self, cmd: GridCmd, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_copy_as(&mut self, cmd: GridCmd, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref() else {
             return;
         };
@@ -1092,7 +1100,7 @@ impl Editor {
 
     /// `M-x org-table-to-grid` in a text buffer: open the org or Markdown
     /// table around point as a new grid buffer (`C-x C-w` saves it as CSV).
-    pub(super) fn org_table_to_grid(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn org_table_to_grid(&mut self, cx: &mut Context<Self>) {
         if self.active.grid.is_some() {
             self.echo("Already a grid", cx);
             return;
@@ -1155,7 +1163,12 @@ impl Editor {
     /// bold unless it is bold, its format with a decimal place more — so the
     /// whole selection ends up alike. `code` (a format code or preset name)
     /// overrides `cmd` with that number format.
-    pub(super) fn grid_format(&mut self, cmd: GridCmd, code: Option<&str>, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_format(
+        &mut self,
+        cmd: GridCmd,
+        code: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -1268,7 +1281,7 @@ impl Editor {
     /// the replacing is `grid-substitute` (scheme/grid.scm), so `c` runs the
     /// same y/n session as `M-%`. Without `g` only a cell's first match is
     /// replaced, as on a line.
-    pub(super) fn grid_ex_substitute(
+    pub(in crate::editor) fn grid_ex_substitute(
         &mut self,
         parsed: &super::ex::ExLine,
         cmd: &str,

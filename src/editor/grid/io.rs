@@ -114,10 +114,10 @@ impl Editor {
         let mut xlsx_rows = Vec::new();
         let mut book = None;
         let (wb, background) = if ext.as_deref() == Some("xlsx") {
-            match super::super::grid_xlsx::load(&bytes, 0, &self.grid_fn_names()) {
+            match super::xlsx::load(&bytes, 0, &self.grid_fn_names()) {
                 Ok(l) => {
                     if l.sheets.len() > 1 {
-                        book = Some(super::super::grid_xlsx::BookStore::new(
+                        book = Some(super::xlsx::BookStore::new(
                             l.sheets.clone(),
                             l.data,
                             Some(path.clone()),
@@ -571,7 +571,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         enum Parsed {
-            Xlsx(Box<super::super::grid_xlsx::Loaded>),
+            Xlsx(Box<super::xlsx::Loaded>),
             Csv(Box<Workbook>),
             /// Too big to parse here: a prefix now, the rest in the background.
             Big,
@@ -589,7 +589,7 @@ impl Editor {
         };
         let ext = g.ext.clone();
         let parsed = if ext.as_deref() == Some("xlsx") {
-            Parsed::Xlsx(Box::new(super::super::grid_xlsx::load(
+            Parsed::Xlsx(Box::new(super::xlsx::load(
                 &bytes,
                 g.xlsx.sheet,
                 &self.grid_fn_names(),
@@ -622,7 +622,7 @@ impl Editor {
                 // The workbook as the file has it now, for every sheet.
                 match &g.xlsx.book {
                     Some(book) => {
-                        let fresh = super::super::grid_xlsx::BookStore::new(
+                        let fresh = super::xlsx::BookStore::new(
                             l.sheets.clone(),
                             l.data,
                             book.borrow().path.clone(),
@@ -630,7 +630,7 @@ impl Editor {
                         book.swap(&fresh);
                     }
                     None if l.sheets.len() > 1 => {
-                        g.xlsx.book = Some(super::super::grid_xlsx::BookStore::new(
+                        g.xlsx.book = Some(super::xlsx::BookStore::new(
                             l.sheets.clone(),
                             l.data,
                             workbook.or_else(|| g.xlsx.source.clone()),

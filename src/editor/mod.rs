@@ -53,21 +53,14 @@ mod files;
 mod files_tests;
 mod grammars;
 mod grid;
-mod grid_cursors;
 #[cfg(test)]
 mod grid_dedup_tests;
 #[cfg(test)]
 mod grid_editor_tests;
-mod grid_element;
-mod grid_formula;
-mod grid_ops;
 #[cfg(test)]
 mod grid_regression_tests;
-mod grid_sheets;
 #[cfg(test)]
 mod grid_tests;
-mod grid_wrap;
-mod grid_xlsx;
 mod helm;
 mod hexbuf;
 mod hexbuf_element;
@@ -1186,8 +1179,8 @@ pub struct Editor {
     /// `ge` popup (see [`grid::GridUi`]).
     grid_ui: grid::GridUi,
     /// The interpreter for Scheme functions called from formulas, and its
-    /// calls in flight (see [`grid_formula::GridFnState`]).
-    grid_fns: grid_formula::GridFnState,
+    /// calls in flight (see [`grid::formula::GridFnState`]).
+    grid_fns: grid::formula::GridFnState,
     /// The keyboard macro being recorded (`C-x (`), if any.
     macro_recording: Option<Vec<MacroEvent>>,
     /// The last completed keyboard macro, for replay (`C-x e`).

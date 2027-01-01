@@ -528,14 +528,7 @@ struct DocMarginNote {
 
 /// Map a relative range `a..b` into display offsets via `holes`.
 fn rel_to_display(rel: usize, holes: &[Range<usize>]) -> usize {
-    let mut hidden = 0usize;
-    for h in holes {
-        if rel <= h.start {
-            break;
-        }
-        hidden += rel.min(h.end) - h.start;
-    }
-    rel.saturating_sub(hidden)
+    crate::element::range_to_display(rel, holes)
 }
 
 /// Emit per-row selection quads across a wrapped proportional line.

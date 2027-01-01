@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use gpui::Context;
 
-use super::grid::{GridDoc, SHEET};
-use super::*;
+use super::super::*;
+use super::{GridDoc, SHEET};
 use sheets::WorkbookSource;
 use sheets::formula::ast::Expr;
 use sheets::formula::engine::{Engine, display_text, is_formula, store_formula};
@@ -29,7 +29,7 @@ const SLICE: Duration = Duration::from_millis(8);
 
 /// The interpreter for Scheme functions called from formulas (started the
 /// first time one is defined), and the calls in flight.
-pub(super) struct GridFnState {
+pub(in crate::editor) struct GridFnState {
     pub engine: Option<crate::grid_fn::GridFnEngine>,
     /// Drains the interpreter's outcomes.
     pub task: Option<gpui::Task<()>>,
@@ -59,7 +59,7 @@ impl Default for GridFnState {
 /// becomes a formula, in Excel's canonical form when it parses (`=sum(a1)`
 /// → `=SUM(A1)`); `'=…` is the literal text `=…` (Excel's escape); anything
 /// else is stored as typed.
-pub(super) fn stored_input(text: &str) -> String {
+pub(in crate::editor) fn stored_input(text: &str) -> String {
     if text.len() > 1 && text.starts_with('=') {
         let parsed = sheets::formula::parse::parse(text).or_else(|err| {
             // Excel closes parentheses left open (`=SUM(B4,B5` → `…)`).
@@ -181,7 +181,7 @@ impl<'a> IndexMap<'a> {
 impl GridDoc {
     /// What this grid holds that CSV can't store — formulas, hand-set
     /// formatting (bold, colors, number formats) — or `None`.
-    pub(super) fn csv_would_lose(&self) -> Option<&'static str> {
+    pub(in crate::editor) fn csv_would_lose(&self) -> Option<&'static str> {
         if self
             .xlsx
             .book
@@ -200,18 +200,18 @@ impl GridDoc {
 
     /// A CSV grid holding formulas or formatting can't be saved as CSV: it
     /// saves as `.xlsx` instead (see the plan's §7).
-    pub(super) fn csv_blocked(&self) -> bool {
+    pub(in crate::editor) fn csv_blocked(&self) -> bool {
         !self.is_xlsx() && self.csv_would_lose().is_some()
     }
 
     /// Whether this grid saves as `.xlsx` (it visits an `.xlsx` file).
-    pub(super) fn is_xlsx(&self) -> bool {
+    pub(in crate::editor) fn is_xlsx(&self) -> bool {
         self.ext.as_deref() == Some("xlsx")
     }
 
     /// What a cell draws: its formula under `grid-show-formulas`, else what
     /// it shows.
-    pub(super) fn shown_text(&self, r: usize, c: usize) -> &str {
+    pub(in crate::editor) fn shown_text(&self, r: usize, c: usize) -> &str {
         if self.view.show_formulas && self.is_formula_at(r, c) {
             display_text(self.wb.cell(SHEET, r, c))
         } else {
@@ -222,7 +222,7 @@ impl GridDoc {
     /// A cell shown under number format `code`: the text, and whether the
     /// value reads as a number or date (so it aligns right). `None` when the
     /// format doesn't apply — an error value, or a formula shown as source.
-    pub(super) fn number_formatted(
+    pub(in crate::editor) fn number_formatted(
         &self,
         r: usize,
         c: usize,
@@ -255,18 +255,18 @@ impl GridDoc {
     /// ([`sheets::formula::engine::input_text`]): a formula's source
     /// (`=SUM(A1:A3)`), literal text starting with `=` as `'=…`, anything
     /// else as stored.
-    pub(super) fn source(&self, r: usize, c: usize) -> std::borrow::Cow<'_, str> {
+    pub(in crate::editor) fn source(&self, r: usize, c: usize) -> std::borrow::Cow<'_, str> {
         sheets::formula::engine::input_text(self.wb.cell(SHEET, r, c))
     }
 
     /// Whether `(r, c)` holds a formula.
-    pub(super) fn is_formula_at(&self, r: usize, c: usize) -> bool {
+    pub(in crate::editor) fn is_formula_at(&self, r: usize, c: usize) -> bool {
         is_formula(self.wb.cell(SHEET, r, c))
     }
 
     /// The computed value of a formula cell, or of a cell a formula spills
     /// into.
-    pub(super) fn formula_value(&self, r: usize, c: usize) -> Option<&Value> {
+    pub(in crate::editor) fn formula_value(&self, r: usize, c: usize) -> Option<&Value> {
         self.formulas.result(r, c).or_else(|| {
             (self.formulas.has_spills() && self.wb.cell(SHEET, r, c).is_empty())
                 .then(|| self.formulas.spilled_value(r, c))
@@ -276,7 +276,7 @@ impl GridDoc {
 
     /// For a cell another formula spills into: that formula's source, which
     /// the formula bar shows (greyed) for it, as Excel does.
-    pub(super) fn spill_source(&self, r: usize, c: usize) -> Option<String> {
+    pub(in crate::editor) fn spill_source(&self, r: usize, c: usize) -> Option<String> {
         if !self.wb.cell(SHEET, r, c).is_empty() {
             return None;
         }
@@ -286,7 +286,7 @@ impl GridDoc {
 
     /// Whether the formula bar shows another cell's formula (the cursor is
     /// on a spilled value): it's drawn greyed.
-    pub(super) fn bar_ghost(&self) -> bool {
+    pub(in crate::editor) fn bar_ghost(&self) -> bool {
         let (r, c) = self.view.cursor;
         self.view.edit.is_none()
             && self.selection().is_single()
@@ -295,7 +295,7 @@ impl GridDoc {
 
     /// The spill range to outline: the one the cursor cell's formula
     /// spills into, or spills over the cursor cell.
-    pub(super) fn cursor_spill(&self) -> Option<CellRange> {
+    pub(in crate::editor) fn cursor_spill(&self) -> Option<CellRange> {
         let (r, c) = self.view.cursor;
         let (ar, ac) = self.formulas.spilled_from(r, c).unwrap_or((r, c));
         let (r0, c0, r1, c1) = self.formulas.spill_range(ar, ac)?;
@@ -304,14 +304,14 @@ impl GridDoc {
 
     /// `(rows, cols)` of what's shown: the used area, and any values
     /// spilled past it.
-    pub(super) fn shown_extent(&self) -> (usize, usize) {
+    pub(in crate::editor) fn shown_extent(&self) -> (usize, usize) {
         let (rows, cols) = self.used();
         let (sr, sc) = self.formulas.spill_extent();
         (rows.max(sr), cols.max(sc))
     }
 
     /// Every formula's position and parsed form, before a structural edit.
-    pub(super) fn formula_snapshot(&self) -> Option<Vec<(Pos, Expr)>> {
+    pub(in crate::editor) fn formula_snapshot(&self) -> Option<Vec<(Pos, Expr)>> {
         (self.formulas.formula_count() > 0).then(|| {
             self.formulas
                 .positions()
@@ -322,7 +322,7 @@ impl GridDoc {
 
     /// After a structural edit: rewrite every formula the edit affected, in
     /// place, as a cell edit (so it undoes with the structural one).
-    pub(super) fn rewrite_after(&mut self, changes: &[Change], snap: Vec<(Pos, Expr)>) {
+    pub(in crate::editor) fn rewrite_after(&mut self, changes: &[Change], snap: Vec<(Pos, Expr)>) {
         /// One formula followed through the edit.
         struct Item {
             pos: Pos,
@@ -410,7 +410,7 @@ impl GridDoc {
     /// Carry hand-set formatting, and column and row sizes and hidden
     /// flags, along with the cells a structural edit moved; those of deleted
     /// cells go with them.
-    pub(super) fn remap_layout(&mut self, changes: &[Change]) {
+    pub(in crate::editor) fn remap_layout(&mut self, changes: &[Change]) {
         for change in changes {
             if matches!(change, Change::Cells(_) | Change::Reshaped) {
                 continue;
@@ -430,7 +430,7 @@ impl GridDoc {
 
     /// Hand the model's change log to the engine and run a recalculation
     /// slice. Returns whether work remains (the editor schedules more).
-    pub(super) fn absorb_changes(&mut self) -> bool {
+    pub(in crate::editor) fn absorb_changes(&mut self) -> bool {
         let changes = self.wb.take_changes();
         if !changes.is_empty() {
             let structural = changes.iter().any(|c| !matches!(c, Change::Cells(_)));
@@ -457,7 +457,7 @@ impl GridDoc {
     }
 
     /// Re-index every formula from scratch (a load or reload).
-    pub(super) fn rebuild_formulas(&mut self) {
+    pub(in crate::editor) fn rebuild_formulas(&mut self) {
         self.wb.take_changes();
         let src = WorkbookSource::with_other_sheets(&self.wb, SHEET, &self.xlsx.other_sheets);
         self.formulas = Engine::new();
@@ -467,7 +467,7 @@ impl GridDoc {
     }
 
     /// Run recalculation for up to one slice. Returns whether work remains.
-    pub(super) fn recalc_slice(&mut self) -> bool {
+    pub(in crate::editor) fn recalc_slice(&mut self) -> bool {
         if !self.formulas.busy() {
             return false;
         }
@@ -479,14 +479,14 @@ impl GridDoc {
 impl Editor {
     /// The Scheme grid functions defined now, upper case (as formulas call
     /// them).
-    pub(super) fn grid_fn_names(&self) -> HashSet<String> {
+    pub(in crate::editor) fn grid_fn_names(&self) -> HashSet<String> {
         self.grid_fns.names.keys().cloned().collect()
     }
 
     /// After a grid command: absorb edits into the formula engine, and if a
     /// large recalculation didn't finish in one slice, keep it going on later
     /// frames (stale results draw until then).
-    pub(super) fn grid_formulas_after(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_formulas_after(&mut self, cx: &mut Context<Self>) {
         if !self.grid_fns.names.is_empty()
             && let Some(g) = self.active.grid.as_deref_mut()
         {
@@ -561,7 +561,7 @@ impl Editor {
     /// Save the active grid as an `.xlsx` file (the required Save As for a
     /// CSV holding formulas). The buffer then visits the new file; the CSV
     /// it came from is left untouched on disk.
-    pub(super) fn grid_save_as_xlsx(&mut self, input: &str, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_save_as_xlsx(&mut self, input: &str, cx: &mut Context<Self>) {
         let mut target = PathBuf::from(expand_path(input));
         if target
             .extension()
@@ -620,7 +620,7 @@ impl Editor {
     /// `define-grid-function` / `define-grid-helper` ran: share it with the
     /// grid-function interpreter (started on first use) and, for a function,
     /// make it callable from formulas.
-    pub(super) fn grid_register_function(
+    pub(in crate::editor) fn grid_register_function(
         &mut self,
         name: String,
         source: String,
@@ -680,7 +680,7 @@ impl Editor {
         }));
     }
 
-    pub(super) fn grid_set_function_timeout(&mut self, secs: u64) {
+    pub(in crate::editor) fn grid_set_function_timeout(&mut self, secs: u64) {
         self.grid_fns.timeout = secs;
         if let Some(fns) = &self.grid_fns.engine {
             fns.set_timeout(secs);
@@ -688,7 +688,7 @@ impl Editor {
     }
 
     /// Send every grid's queued Scheme calls to the interpreter.
-    pub(super) fn grid_dispatch_calls(&mut self) {
+    pub(in crate::editor) fn grid_dispatch_calls(&mut self) {
         let Some(fns) = &self.grid_fns.engine else {
             return;
         };
@@ -768,7 +768,7 @@ impl Editor {
 
     /// Outline what the cursor's formula reads (`precedents`) or the
     /// formulas reading the cursor cell; cleared by the next command.
-    pub(super) fn grid_trace(&mut self, precedents: bool, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_trace(&mut self, precedents: bool, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -825,7 +825,7 @@ impl Editor {
     /// Point mode: steer the reference being pointed at by `(dr, dc)`
     /// (`extend` keeps the anchor, making a range). Returns whether the edit
     /// was in point mode (otherwise the key does its usual thing).
-    pub(super) fn grid_point(
+    pub(in crate::editor) fn grid_point(
         &mut self,
         dr: isize,
         dc: isize,
@@ -903,7 +903,7 @@ impl Editor {
 
     /// Open, update, or close the function-name dropdown to match the
     /// edit (called after every command).
-    pub(super) fn grid_refresh_completion(&mut self) {
+    pub(in crate::editor) fn grid_refresh_completion(&mut self) {
         let found = self.completion_candidates();
         let Some(e) = self
             .active
@@ -939,7 +939,7 @@ impl Editor {
     }
 
     /// Whether the dropdown is showing.
-    pub(super) fn grid_completion_open(&self) -> bool {
+    pub(in crate::editor) fn grid_completion_open(&self) -> bool {
         self.active
             .grid
             .as_ref()
@@ -948,7 +948,7 @@ impl Editor {
     }
 
     /// Move the dropdown's highlight by `delta` (wrapping).
-    pub(super) fn grid_completion_move(&mut self, delta: isize, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_completion_move(&mut self, delta: isize, cx: &mut Context<Self>) {
         if let Some(c) = self
             .active
             .grid
@@ -963,7 +963,7 @@ impl Editor {
     }
 
     /// Close the dropdown until the text changes (Escape).
-    pub(super) fn grid_completion_dismiss(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_completion_dismiss(&mut self, cx: &mut Context<Self>) {
         if let Some(e) = self
             .active
             .grid
@@ -978,7 +978,7 @@ impl Editor {
 
     /// Accept the dropdown's highlighted name (or row `index`): replace the
     /// partial name with `NAME(`. Returns whether the dropdown was open.
-    pub(super) fn grid_complete_function(
+    pub(in crate::editor) fn grid_complete_function(
         &mut self,
         index: Option<usize>,
         cx: &mut Context<Self>,
@@ -1006,7 +1006,7 @@ impl Editor {
 
     /// What the dropdown shows: each name with its argument list, the
     /// highlighted one's full signature in the side panel.
-    pub(super) fn grid_completion_view(g: &GridDoc) -> Option<super::CompletionView> {
+    pub(in crate::editor) fn grid_completion_view(g: &GridDoc) -> Option<super::CompletionView> {
         let c = g.view.edit.as_ref()?.completion.as_ref()?;
         let sig = |n: &str| sheets::formula::func::sigs::signature(n);
         let items = c
@@ -1032,7 +1032,7 @@ impl Editor {
 
     /// The echo-area hint while typing a formula: the signature of the call
     /// the caret is in (function names show in the dropdown instead).
-    pub(super) fn grid_formula_hint(&self) -> Option<String> {
+    pub(in crate::editor) fn grid_formula_hint(&self) -> Option<String> {
         let g = self.active.grid.as_ref()?;
         let Some(e) = g.view.edit.as_ref() else {
             // On a formula that doesn't parse: say why.
@@ -1058,7 +1058,7 @@ impl Editor {
     }
 
     /// `M-x grid-recalculate` (F9): recalculate every formula.
-    pub(super) fn grid_recalculate(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_recalculate(&mut self, cx: &mut Context<Self>) {
         if let Some(g) = self.active.grid.as_deref_mut() {
             g.formulas.mark_all();
             g.formulas.forget_calls();
@@ -1071,7 +1071,7 @@ impl Editor {
 /// Formula `source` (`=…`) moved by `(dr, dc)`, as a copy/fill moves it:
 /// unanchored references follow. Text that isn't a parseable formula is
 /// returned unchanged.
-pub(super) fn translated(source: &str, dr: isize, dc: isize) -> String {
+pub(in crate::editor) fn translated(source: &str, dr: isize, dc: isize) -> String {
     if !source.starts_with('=') {
         return source.to_string();
     }
@@ -1088,7 +1088,7 @@ pub(super) fn translated(source: &str, dr: isize, dc: isize) -> String {
 /// same text back into a grid can paste formulas (translated) rather than
 /// their copied results, and Paste Special can take values or formats.
 #[derive(Clone, Debug)]
-pub(super) struct FormulaClip {
+pub(in crate::editor) struct FormulaClip {
     /// The clipboard text the copy produced (a paste matches on it).
     pub text: String,
     /// `(block row, block col, source row, source col, formula text)`.
@@ -1104,7 +1104,7 @@ impl GridDoc {
     /// What a copy of `sel` (with clipboard `text`) remembers: its formula
     /// cells and formatting, with rows as `visible_block` takes them (shown
     /// rows only). `None` when there's nothing beyond the text.
-    pub(super) fn grid_clip(&self, sel: &CellRange, text: &str) -> Option<FormulaClip> {
+    pub(in crate::editor) fn grid_clip(&self, sel: &CellRange, text: &str) -> Option<FormulaClip> {
         let (rows, cols) = self.used();
         let mut clip = FormulaClip {
             text: text.to_string(),
@@ -1145,7 +1145,7 @@ impl GridDoc {
     /// computed, `TRUE`/`FALSE`, an error as its literal (`#DIV/0!`, which
     /// reads back as that error), text starting with `=` behind `'`. A cell
     /// that isn't a formula gives its own input text.
-    pub(super) fn value_input(&self, r: usize, c: usize) -> String {
+    pub(in crate::editor) fn value_input(&self, r: usize, c: usize) -> String {
         let stored = self.wb.cell(SHEET, r, c);
         let formula = is_formula(stored);
         let value = if formula {
@@ -1165,7 +1165,7 @@ impl GridDoc {
     }
 
     /// Whether `(r, c)` shows a value another formula spills into it.
-    pub(super) fn is_spilled(&self, r: usize, c: usize) -> bool {
+    pub(in crate::editor) fn is_spilled(&self, r: usize, c: usize) -> bool {
         self.formulas.has_spills()
             && self.wb.cell(SHEET, r, c).is_empty()
             && self.formulas.spilled_from(r, c).is_some()
@@ -1175,7 +1175,7 @@ impl GridDoc {
 /// `n` as text that reads back as exactly `n`: the 15-digit General form the
 /// cell showed when that is exact (`0.5`, `1E+20`), else every digit needed
 /// (`0.30000000000000004` for `=0.1+0.2`), as Excel keeps the full double.
-pub(super) fn exact_number(n: f64) -> String {
+pub(in crate::editor) fn exact_number(n: f64) -> String {
     use sheets::formula::value::{general_format, parse_number};
     let shown = general_format(n);
     if parse_number(&shown) == Some(n) {

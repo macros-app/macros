@@ -910,7 +910,7 @@ pub(super) fn resolve_project_root(dir: &std::path::Path) -> Option<std::path::P
 
 fn shorten_home_path(path: &std::path::Path) -> String {
     let raw = path.to_string_lossy();
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+    if let Some(home) = crate::runtime::home_dir() {
         let home_str = home.to_string_lossy();
         let home_trimmed = home_str.trim_end_matches(['/', '\\']);
         if !home_trimmed.is_empty() && raw.starts_with(home_trimmed) {
@@ -924,6 +924,51 @@ fn shorten_home_path(path: &std::path::Path) -> String {
         }
     }
     raw.into_owned()
+}
+
+/// Omit disposable `Placeholder` panes whenever any real pane is present in a
+/// tab group.
+fn filter_non_placeholder_panes<T>(panes: Vec<T>, tier_of: impl Fn(&T) -> BufferTabTier) -> Vec<T> {
+    if panes
+        .iter()
+        .any(|p| tier_of(p) != BufferTabTier::Placeholder)
+    {
+        panes
+            .into_iter()
+            .filter(|p| tier_of(p) != BufferTabTier::Placeholder)
+            .collect()
+    } else {
+        panes
+    }
+}
+
+/// Derive a tab group's `(label, subtitle)` from its visible pane count,
+/// prioritized lead buffer name, and optional shared directory.
+fn tab_group_title_and_subtitle(
+    pane_count: usize,
+    lead_name: &str,
+    first_dir: Option<&std::path::Path>,
+) -> (SharedString, Option<SharedString>) {
+    if pane_count >= 2 {
+        if let Some(dir) = first_dir {
+            let folder = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(lead_name);
+            (
+                SharedString::from(folder.to_string()),
+                Some(SharedString::from(shorten_home_path(dir))),
+            )
+        } else {
+            (
+                SharedString::from(lead_name.to_string()),
+                Some(SharedString::from(format!("{pane_count} panels"))),
+            )
+        }
+    } else {
+        (SharedString::from(lead_name.to_string()), None)
+    }
 }
 
 /// Target buffer or workspace represented by a title-bar pill tab.
@@ -1783,17 +1828,7 @@ impl Editor {
             }
             ordered_panes.sort_by_key(|(p, _, _)| p.id);
 
-            let has_non_placeholder = ordered_panes
-                .iter()
-                .any(|(_, _, tier)| *tier != BufferTabTier::Placeholder);
-            let visible_panes: Vec<(&Pane, &Document, BufferTabTier)> = if has_non_placeholder {
-                ordered_panes
-                    .into_iter()
-                    .filter(|(_, _, tier)| *tier != BufferTabTier::Placeholder)
-                    .collect()
-            } else {
-                ordered_panes
-            };
+            let visible_panes = filter_non_placeholder_panes(ordered_panes, |(_, _, t)| *t);
 
             let mut buffers: Vec<String> = Vec::with_capacity(visible_panes.len());
             for (_, doc, _) in &visible_panes {
@@ -1808,19 +1843,12 @@ impl Editor {
                 .iter()
                 .find_map(|(_, doc, _)| self.doc_directory(doc));
             let lead_doc = prioritized[0].1;
-            let label = if visible_panes.len() >= 2 {
-                if let Some(dir) = &first_dir {
-                    dir.file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| lead_doc.name.clone())
-                } else {
-                    lead_doc.name.clone()
-                }
-            } else {
-                lead_doc.name.clone()
-            };
+            let (label, _) = tab_group_title_and_subtitle(
+                visible_panes.len(),
+                &lead_doc.name,
+                first_dir.as_deref(),
+            );
+            let label = label.to_string();
 
             *label_counts.entry(label.clone()).or_insert(0) += 1;
             raw_groups.push((ws.id, label, is_active_ws, buffers));
@@ -1923,17 +1951,8 @@ impl Editor {
                         continue;
                     }
 
-                    let has_non_placeholder = ordered_panes
-                        .iter()
-                        .any(|(_, _, _, tier)| *tier != BufferTabTier::Placeholder);
-                    let visible_panes: Vec<_> = if has_non_placeholder {
-                        ordered_panes
-                            .into_iter()
-                            .filter(|(_, _, _, tier)| *tier != BufferTabTier::Placeholder)
-                            .collect()
-                    } else {
-                        ordered_panes
-                    };
+                    let visible_panes =
+                        filter_non_placeholder_panes(ordered_panes, |(_, _, _, t)| *t);
 
                     let any_primary = visible_panes
                         .iter()
@@ -2031,30 +2050,11 @@ impl Editor {
 
                     let primary_icon = icons.first().copied().unwrap_or(TabIcon::File);
                     let lead_name = &prioritized[0].1.name;
-                    let (label, subtitle) = if visible_panes.len() >= 2 {
-                        if let Some(dir) = &dir_path {
-                            let folder = dir
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                                .unwrap_or_else(|| lead_name.clone());
-                            (
-                                SharedString::from(folder),
-                                Some(SharedString::from(shorten_home_path(dir))),
-                            )
-                        } else {
-                            (
-                                SharedString::from(lead_name.clone()),
-                                Some(SharedString::from(format!(
-                                    "{} panels",
-                                    visible_panes.len()
-                                ))),
-                            )
-                        }
-                    } else {
-                        (SharedString::from(lead_name.clone()), None)
-                    };
+                    let (label, subtitle) = tab_group_title_and_subtitle(
+                        visible_panes.len(),
+                        lead_name,
+                        dir_path.as_deref(),
+                    );
 
                     tabs.push(TitlebarTab {
                         label,
@@ -2254,17 +2254,7 @@ impl Editor {
                 }
                 ordered_panes.sort_by_key(|(p, _, _)| p.id);
 
-                let has_non_placeholder = ordered_panes
-                    .iter()
-                    .any(|(_, _, tier)| *tier != BufferTabTier::Placeholder);
-                let visible_panes: Vec<(&Pane, &Document, BufferTabTier)> = if has_non_placeholder {
-                    ordered_panes
-                        .into_iter()
-                        .filter(|(_, _, tier)| *tier != BufferTabTier::Placeholder)
-                        .collect()
-                } else {
-                    ordered_panes
-                };
+                let visible_panes = filter_non_placeholder_panes(ordered_panes, |(_, _, t)| *t);
 
                 let any_primary = visible_panes
                     .iter()
@@ -2317,30 +2307,11 @@ impl Editor {
 
                 let primary_icon = icons.first().copied().unwrap_or(TabIcon::File);
                 let lead_doc = prioritized[0].1;
-                let (label, subtitle) = if visible_panes.len() >= 2 {
-                    if let Some(dir) = &first_dir {
-                        let folder = dir
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| lead_doc.name.clone());
-                        (
-                            SharedString::from(folder),
-                            Some(SharedString::from(shorten_home_path(dir))),
-                        )
-                    } else {
-                        (
-                            SharedString::from(lead_doc.name.clone()),
-                            Some(SharedString::from(format!(
-                                "{} panels",
-                                visible_panes.len()
-                            ))),
-                        )
-                    }
-                } else {
-                    (SharedString::from(lead_doc.name.clone()), None)
-                };
+                let (label, subtitle) = tab_group_title_and_subtitle(
+                    visible_panes.len(),
+                    &lead_doc.name,
+                    first_dir.as_deref(),
+                );
 
                 tabs.push(TitlebarTab {
                     label,

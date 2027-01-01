@@ -20,9 +20,9 @@ use gpui::{
 
 use crate::theme::{rgb, rgba};
 
-use super::Editor;
-use super::grid::{BAR_HEIGHT, GridDoc, GridDrag, GridGeom, NAME_BOX_WIDTH, SHEET};
-use super::surface_element::{char_advance, push_border, rect, run};
+use super::super::Editor;
+use super::super::surface_element::{char_advance, push_border, rect, run};
+use super::{BAR_HEIGHT, GridDoc, GridDrag, GridGeom, NAME_BOX_WIDTH, SHEET};
 use crate::theme::Theme;
 use sheets::formula::refs::Axis;
 use sheets::grid::cellfmt::{self, CellFmt};

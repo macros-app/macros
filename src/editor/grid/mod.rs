@@ -20,9 +20,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+pub(super) mod cursors;
+pub(super) mod element;
+pub(super) mod formula;
 mod input;
 mod io;
+pub(super) mod ops;
 mod script;
+pub(super) mod worksheets;
+pub(super) mod wrap;
+pub(super) mod xlsx;
 
 use super::*;
 use input::line_kind;
@@ -107,7 +114,7 @@ pub(super) struct GridUi {
     /// A background slice loop is finishing a large recalculation.
     pub recalc_scheduled: bool,
     /// The formulas of the last grid copy (see `FormulaClip`).
-    pub formula_clip: Option<super::grid_formula::FormulaClip>,
+    pub formula_clip: Option<formula::FormulaClip>,
     /// Where the grid's function-name dropdown was painted (for clicks).
     pub completion_hit: Option<PopupHit>,
     /// A timer chain is scrolling the formula bar under a text drag held
@@ -229,8 +236,8 @@ enum Hist {
     /// Columns hidden (`hidden`) or shown.
     Hide { cols: Vec<usize>, hidden: bool },
     /// A sheet added, renamed, deleted or moved: replayed by the editor
-    /// across the workbook (see `grid_sheets.rs`).
-    Sheet(super::grid_sheets::SheetStep),
+    /// across the workbook (see `worksheets.rs`).
+    Sheet(worksheets::SheetStep),
     /// Everything one Scheme command (or one native command made of
     /// several edits) did: undone last-first, as one step.
     Group(Vec<Hist>),
@@ -358,11 +365,11 @@ pub(super) struct XlsxState {
     /// were last handed to the other open sheets.
     pub sheet_published: Option<(u64, u64)>,
     /// The workbook this sheet belongs to, shared with its other sheets'
-    /// buffers, once it has several sheets (see `grid_sheets.rs`).
-    pub book: Option<super::grid_xlsx::Book>,
+    /// buffers, once it has several sheets (see `worksheets.rs`).
+    pub book: Option<xlsx::Book>,
     /// Sheet operations an undo or redo just replayed here, for the editor
     /// to carry out across the workbook (`true`: undone).
-    pub sheet_replays: Vec<(super::grid_sheets::SheetStep, bool)>,
+    pub sheet_replays: Vec<(worksheets::SheetStep, bool)>,
 }
 
 /// A grid's state against the file on disk.
@@ -749,7 +756,7 @@ impl GridDoc {
     }
 
     /// Record a sheet operation as an undo step (with the rest of a batch).
-    pub(super) fn record_sheet_step(&mut self, step: super::grid_sheets::SheetStep) {
+    pub(super) fn record_sheet_step(&mut self, step: worksheets::SheetStep) {
         self.record(Hist::Sheet(step));
     }
 
@@ -1331,7 +1338,7 @@ impl GridDoc {
         // What the user typed becomes what's stored (`=…` → a formula).
         let edits: Vec<(usize, usize, String)> = edits
             .iter()
-            .map(|(r, c, t)| (*r, *c, super::grid_formula::stored_input(t)))
+            .map(|(r, c, t)| (*r, *c, formula::stored_input(t)))
             .collect();
         let changes: Vec<CellChange> = edits
             .iter()

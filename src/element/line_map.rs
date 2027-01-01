@@ -111,6 +111,19 @@ pub(super) fn to_display(rel: usize, holes: &[(usize, usize)]) -> usize {
     rel - removed
 }
 
+/// Same as [`to_display`] for `Range<usize>` holes (used by Prose concealed
+/// markdown spans).
+pub(crate) fn range_to_display(rel: usize, holes: &[std::ops::Range<usize>]) -> usize {
+    let mut hidden = 0usize;
+    for h in holes {
+        if rel <= h.start {
+            break;
+        }
+        hidden += rel.min(h.end) - h.start;
+    }
+    rel.saturating_sub(hidden)
+}
+
 /// Inverse of [`to_display`]: a display-text index back to a line-relative buffer
 /// offset (landing just past any hole it sits at).
 pub(super) fn from_display(disp: usize, holes: &[(usize, usize)]) -> usize {

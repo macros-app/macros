@@ -1612,6 +1612,84 @@ impl Editor {
         self.new_workspace_tab_with_action_in_dir(action, None, cx);
     }
 
+    /// Populate `target_id` (an ephemeral placeholder pane in either a brand-new
+    /// workspace tab or a freshly created split) with the buffer described by
+    /// `action`. When `new_tab_dir` is `Some`, terminal launches start in that
+    /// explicit directory (matching the `+` new-tab button) and Scratch marks
+    /// `show_non_primary` on the active workspace tab.
+    fn open_new_buffer_menu_action(
+        &mut self,
+        target_id: usize,
+        action: NewBufferMenuAction,
+        new_tab_dir: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            NewBufferMenuAction::NewEmptyBuffer => {
+                self.new_empty_buffer(cx);
+                self.clear_pane_ephemeral(target_id);
+            }
+            NewBufferMenuAction::NewGridBuffer => {
+                self.new_grid_buffer(cx);
+                self.clear_pane_ephemeral(target_id);
+            }
+            NewBufferMenuAction::NewProseBuffer => {
+                self.new_prose_buffer(cx);
+                self.clear_pane_ephemeral(target_id);
+            }
+            NewBufferMenuAction::Scratch => {
+                self.open_scratch_buffer(cx);
+                self.clear_pane_ephemeral(target_id);
+                if new_tab_dir.is_some() {
+                    self.workspace_tabs[self.active_workspace_idx].show_non_primary = true;
+                }
+            }
+            NewBufferMenuAction::Welcome => {
+                // Show `*welcome*` immediately (creating a placeholder if not
+                // yet rendered so the pane shows it with zero flicker and stays
+                // reusable), then dispatch `welcome` to render/refresh.
+                if self.has_buffer("*welcome*") {
+                    self.switch_to_buffer_in_current_pane("*welcome*", true, cx);
+                } else {
+                    self.switch_to_doc(make_special_document(
+                        "*welcome*".into(),
+                        "welcome-mode",
+                        "",
+                    ));
+                    self.after_activation(true, cx);
+                }
+                self.clear_pane_ephemeral(target_id);
+                self.script.dispatch_action("welcome", None);
+            }
+            NewBufferMenuAction::Terminal => {
+                // Keep target pane ephemeral so the dispatched terminal replaces
+                // it in place.
+                if let Some(start_dir) = new_tab_dir {
+                    self.script
+                        .dispatch_action("term-in-directory", Some(&start_dir));
+                } else {
+                    self.publish_point();
+                    self.script.dispatch_action("term", None);
+                }
+            }
+            NewBufferMenuAction::TermProgram(program) => {
+                if let Some(start_dir) = new_tab_dir {
+                    self.script
+                        .dispatch_action_args("term-open-in-directory", vec![program, start_dir]);
+                } else {
+                    self.publish_point();
+                    self.script.dispatch_action("term-open", Some(&program));
+                }
+            }
+            NewBufferMenuAction::Command { name, arg } => {
+                // Keep target pane ephemeral so whatever buffer the command
+                // opens replaces it in place.
+                self.publish_point();
+                self.script.dispatch_action(&name, arg.as_deref());
+            }
+        }
+    }
+
     fn new_workspace_tab_with_action_in_dir(
         &mut self,
         action: NewBufferMenuAction,
@@ -1625,73 +1703,12 @@ impl Editor {
             return;
         }
         self.prepare_new_workspace_tab();
-        let new_tab_start_dir = || {
-            dir.filter(|p| p.is_dir())
-                .map(|p| p.to_string_lossy().into_owned())
-                .or_else(|| crate::runtime::home_dir().map(|p| p.to_string_lossy().into_owned()))
-                .unwrap_or_default()
-        };
-        match action {
-            NewBufferMenuAction::NewEmptyBuffer => {
-                self.new_empty_buffer(cx);
-                self.clear_pane_ephemeral(0);
-            }
-            NewBufferMenuAction::NewGridBuffer => {
-                self.new_grid_buffer(cx);
-                self.clear_pane_ephemeral(0);
-            }
-            NewBufferMenuAction::NewProseBuffer => {
-                self.new_prose_buffer(cx);
-                self.clear_pane_ephemeral(0);
-            }
-            NewBufferMenuAction::Terminal => {
-                // Keep pane 0 ephemeral so the dispatched terminal replaces it
-                // in place. New workspace tabs opened from the title-bar "+"
-                // button start in `$HOME` (`%USERPROFILE%` on Windows); CLI
-                // launches pass the caller shell's working directory when
-                // available.
-                let start_dir = new_tab_start_dir();
-                self.script
-                    .dispatch_action("term-in-directory", Some(&start_dir));
-            }
-            NewBufferMenuAction::Scratch => {
-                self.open_scratch_buffer(cx);
-                self.clear_pane_ephemeral(0);
-                self.workspace_tabs[self.active_workspace_idx].show_non_primary = true;
-            }
-            NewBufferMenuAction::Welcome => {
-                // Show `*welcome*` immediately (creating a placeholder if not
-                // yet rendered so the new tab shows it with zero flicker and
-                // stays reusable), then dispatch `welcome` to render/refresh.
-                if self.has_buffer("*welcome*") {
-                    self.switch_to_buffer_in_current_pane("*welcome*", true, cx);
-                } else {
-                    self.switch_to_doc(make_special_document(
-                        "*welcome*".into(),
-                        "welcome-mode",
-                        "",
-                    ));
-                    self.after_activation(true, cx);
-                }
-                self.clear_pane_ephemeral(0);
-                self.script.dispatch_action("welcome", None);
-            }
-            NewBufferMenuAction::TermProgram(program) => {
-                // Keep pane 0 ephemeral so `term-open-in-directory` replaces it
-                // in place. Start in `$HOME` (or CLI `dir`), matching `+` ->
-                // Terminal and remote `NewTabGroup`, rather than inheriting the
-                // previous tab group's directory or a sticky perspective.
-                let start_dir = new_tab_start_dir();
-                self.script
-                    .dispatch_action_args("term-open-in-directory", vec![program, start_dir]);
-            }
-            NewBufferMenuAction::Command { name, arg } => {
-                // Keep pane 0 ephemeral so whatever buffer the command opens
-                // replaces it in place.
-                self.publish_point();
-                self.script.dispatch_action(&name, arg.as_deref());
-            }
-        }
+        let start_dir = dir
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| crate::runtime::home_dir().map(|p| p.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        self.open_new_buffer_menu_action(0, action, Some(start_dir), cx);
         self.sync_tab_groups();
         cx.notify();
     }
@@ -2857,10 +2874,23 @@ impl Editor {
             cx.notify();
             return;
         }
-        // When `*welcome*` is the sole disposable startup screen, replace it
-        // in place instead of stranding `*welcome*` beside a new split.
+        let target_id = self.prepare_split_target_pane(pane_id, axis, cx);
+        self.open_new_buffer_menu_action(target_id, action, None, cx);
+        self.sync_tab_groups();
+        cx.notify();
+    }
+
+    /// Either reuse `pane_id` in place when `*welcome*` is the sole disposable
+    /// startup pane, or split `axis` and select the freshly created ephemeral
+    /// pane, returning the target pane id.
+    fn prepare_split_target_pane(
+        &mut self,
+        pane_id: usize,
+        axis: SplitAxis,
+        cx: &mut Context<Self>,
+    ) -> usize {
         let replace_welcome = self.panes.len() == 1 && self.active.name == "*welcome*";
-        let target_id = if replace_welcome {
+        if replace_welcome {
             self.mark_pane_ephemeral(pane_id);
             pane_id
         } else {
@@ -2869,53 +2899,7 @@ impl Editor {
             self.mark_pane_ephemeral(new_id);
             self.select_pane(new_id, cx);
             new_id
-        };
-        match action {
-            NewBufferMenuAction::NewEmptyBuffer => {
-                self.new_empty_buffer(cx);
-                self.clear_pane_ephemeral(target_id);
-            }
-            NewBufferMenuAction::NewGridBuffer => {
-                self.new_grid_buffer(cx);
-                self.clear_pane_ephemeral(target_id);
-            }
-            NewBufferMenuAction::NewProseBuffer => {
-                self.new_prose_buffer(cx);
-                self.clear_pane_ephemeral(target_id);
-            }
-            NewBufferMenuAction::Scratch => {
-                self.open_scratch_buffer(cx);
-                self.clear_pane_ephemeral(target_id);
-            }
-            NewBufferMenuAction::Welcome => {
-                if self.has_buffer("*welcome*") {
-                    self.switch_to_buffer_in_current_pane("*welcome*", true, cx);
-                } else {
-                    self.switch_to_doc(make_special_document(
-                        "*welcome*".into(),
-                        "welcome-mode",
-                        "",
-                    ));
-                    self.after_activation(true, cx);
-                }
-                self.clear_pane_ephemeral(target_id);
-                self.script.dispatch_action("welcome", None);
-            }
-            NewBufferMenuAction::Terminal => {
-                self.publish_point();
-                self.script.dispatch_action("term", None);
-            }
-            NewBufferMenuAction::TermProgram(program) => {
-                self.publish_point();
-                self.script.dispatch_action("term-open", Some(&program));
-            }
-            NewBufferMenuAction::Command { name, arg } => {
-                self.publish_point();
-                self.script.dispatch_action(&name, arg.as_deref());
-            }
         }
-        self.sync_tab_groups();
-        cx.notify();
     }
 
     /// Toggle `pane_id` between raw text view and `grid-mode` (invoked from the
@@ -4182,7 +4166,7 @@ impl Editor {
                 // A terminal pane draws the grid via `TerminalElement`; everything
                 // else uses the text `EditorElement`.
                 let content = if self.pane_grid(*id).is_some() {
-                    super::grid_element::GridElement {
+                    super::grid::element::GridElement {
                         editor: cx.entity(),
                         pane: *id,
                     }

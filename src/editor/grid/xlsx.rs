@@ -27,21 +27,21 @@ use sheets::xlsx::{self, WriteCell, XFormula, XRow, XStyle, XValue};
 
 use gpui::Context;
 
-use super::Editor;
-use super::grid::{GridDoc, SHEET};
+use super::super::Editor;
+use super::{GridDoc, SHEET};
 
 /// A dynamic-array formula's cell, and the range `(r0, c0, r1, c1)` it
 /// spills into.
-pub(super) type Spill = ((usize, usize), (usize, usize, usize, usize));
+pub(in crate::editor) type Spill = ((usize, usize), (usize, usize, usize, usize));
 
 /// One sheet's contents as a grid holds them: what a sheet with no buffer
 /// open is saved from and opens with.
 #[derive(Clone, Debug, Default)]
-pub(super) struct SheetData {
+pub(in crate::editor) struct SheetData {
     /// Every non-empty cell's text (a formula with its leading MARK).
     pub cells: Vec<(usize, usize, String)>,
     /// Cells to save as text although they read as another type (see
-    /// [`XlsxState::text`](super::grid::XlsxState)).
+    /// [`XlsxState::text`](super::XlsxState)).
     pub text: HashMap<(usize, usize), String>,
     pub formats: Vec<((usize, usize), CellFmt)>,
     /// The values other sheets' formulas read (a formula's result), also
@@ -63,7 +63,7 @@ const PT_PER_PX: f64 = 0.75;
 
 /// A workbook with several sheets, shared by the buffers showing them.
 #[derive(Debug, Default)]
-pub(super) struct BookStore {
+pub(in crate::editor) struct BookStore {
     /// The sheet names, in workbook order.
     pub names: Vec<String>,
     /// The names as last loaded or saved: the workbook is modified while
@@ -78,7 +78,7 @@ pub(super) struct BookStore {
     pub path: Option<PathBuf>,
 }
 
-pub(super) type Book = Rc<RefCell<BookStore>>;
+pub(in crate::editor) type Book = Rc<RefCell<BookStore>>;
 
 impl BookStore {
     /// A store for `names`, every sheet's data in `data` (same order).
@@ -114,7 +114,7 @@ impl BookStore {
 }
 
 /// A loaded `.xlsx`: the grid workbook, and what a rewrite would lose.
-pub(super) struct Loaded {
+pub(in crate::editor) struct Loaded {
     pub wb: Workbook,
     /// Why the file can't be saved over itself (empty: it can).
     pub lossy: Vec<String>,
@@ -244,7 +244,7 @@ fn range_bounds(range: &str) -> Option<(usize, usize, usize, usize)> {
 /// formulas calling only those and built-ins load live; any other formula
 /// keeps the result Excel saved for it (see [`unsupported_names`]). Every
 /// sheet is read, since a save writes every sheet.
-pub(super) fn load(
+pub(in crate::editor) fn load(
     bytes: &[u8],
     index: usize,
     externals: &HashSet<String>,
@@ -391,7 +391,7 @@ fn sheet_data(
             }
             Some(XFormula::Array { text, .. }) => Some(legacy_formula(&format!("={text}"))),
             Some(XFormula::SharedChild { si }) => masters.get(si).map(|(mr, mc, f)| {
-                legacy_formula(&super::grid_formula::translated(
+                legacy_formula(&super::formula::translated(
                     &format!("={f}"),
                     c.row as isize - *mr as isize,
                     c.col as isize - *mc as isize,
@@ -445,7 +445,7 @@ fn sheet_data(
     }
 }
 
-use super::grid_formula::exact_number as number_text;
+use super::formula::exact_number as number_text;
 
 /// How a plain (non-formula) cell's text is written: as a number only when
 /// it is exactly a number's text (`12`, `3.5`), so `007`, `1e5` and
@@ -488,7 +488,7 @@ impl Editor {
     /// The first sheet is the file's own buffer; every other sheet opens as
     /// a buffer of its own, `report.xlsx<Costs>`, which visits no file:
     /// saving it saves the whole workbook. An open sheet buffer is reused.
-    pub(super) fn grid_open_sheet(&mut self, name: &str, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_open_sheet(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref() else {
             self.echo("grid-open-sheet: the current buffer is not a grid", cx);
             return;
@@ -539,7 +539,7 @@ impl Editor {
     /// Hand each listed sheet buffer's values (`None` = the active buffer)
     /// to the other open sheets of its workbook; a sheet whose results change
     /// in turn passes its own on, so chains across sheets settle.
-    pub(super) fn grid_sync_sheets_from(
+    pub(in crate::editor) fn grid_sync_sheets_from(
         &mut self,
         mut work: Vec<Option<usize>>,
         cx: &mut Context<Self>,
@@ -599,14 +599,14 @@ impl Editor {
         }
     }
 
-    pub(super) fn doc_at(&self, slot: Option<usize>) -> &super::Document {
+    pub(in crate::editor) fn doc_at(&self, slot: Option<usize>) -> &super::Document {
         match slot {
             None => &self.active,
             Some(i) => &self.inactive[i],
         }
     }
 
-    pub(super) fn doc_at_mut(&mut self, slot: Option<usize>) -> &mut super::Document {
+    pub(in crate::editor) fn doc_at_mut(&mut self, slot: Option<usize>) -> &mut super::Document {
         match slot {
             None => &mut self.active,
             Some(i) => &mut self.inactive[i],
@@ -626,7 +626,7 @@ fn same_book(a: &Option<Book>, b: &Option<Book>) -> bool {
 
 impl GridDoc {
     /// This sheet's values as other sheets' formulas read them.
-    pub(super) fn sheet_values(&self) -> SheetValues {
+    pub(in crate::editor) fn sheet_values(&self) -> SheetValues {
         let (rows, cols) = self.used();
         let mut cells = self.spilled_cells(|v| v.clone());
         for c in 0..cols {
@@ -670,7 +670,7 @@ impl GridDoc {
     /// This sheet's contents as saved: every non-empty cell, the cells kept
     /// as text, the formatting, the values (formula results), and what
     /// dynamic-array formulas spill.
-    pub(super) fn sheet_data(&self) -> SheetData {
+    pub(in crate::editor) fn sheet_data(&self) -> SheetData {
         let (rows, cols) = self.used();
         let mut cells = Vec::new();
         for c in 0..cols {
@@ -714,7 +714,7 @@ impl GridDoc {
     /// from the shared [`BookStore`] (which the editor brings up to date
     /// with their open buffers before a save; see
     /// [`Editor::grid_flush_book`]).
-    pub(super) fn xlsx_bytes(&self) -> Vec<u8> {
+    pub(in crate::editor) fn xlsx_bytes(&self) -> Vec<u8> {
         let own = self.sheet_data();
         let Some(book) = self.xlsx.book.as_ref() else {
             return write_sheets(&[(&self.wb.sheet(SHEET).name, &own)]);
@@ -932,7 +932,7 @@ mod tests {
     fn resave_grid(bytes: &[u8]) -> sheets::xlsx::Book {
         let l = load(bytes, 0, &HashSet::new()).unwrap();
         assert!(l.lossy.is_empty(), "{:?}", l.lossy);
-        let opts = super::super::grid::GridOptions::default();
+        let opts = super::super::GridOptions::default();
         let mut g = GridDoc::new(l.wb, Some("xlsx".into()), 0, &opts);
         g.xlsx.text = l.text_cells;
         xlsx::read(&g.xlsx_bytes()).unwrap()
@@ -1030,7 +1030,7 @@ mod tests {
     fn regression_text_number_keeps_type_after_edit_and_undo() {
         let bytes = book_of(&[(0, 0, XValue::Text("12".into()), None)]);
         let l = load(&bytes, 0, &HashSet::new()).unwrap();
-        let opts = super::super::grid::GridOptions::default();
+        let opts = super::super::GridOptions::default();
         let mut g = GridDoc::new(l.wb, Some("xlsx".into()), 0, &opts);
         g.xlsx.text = l.text_cells;
         g.model_op(|wb| wb.set_cells(SHEET, &[(0usize, 0usize, "x".to_string())]));

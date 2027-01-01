@@ -13,7 +13,7 @@
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
-use super::grid::{GridDoc, SHEET};
+use super::{GridDoc, SHEET};
 use sheets::formula::value::Value;
 use sheets::grid::cellfmt::CellFmt;
 use sheets::grid::wrap::{self, Metrics};
@@ -25,7 +25,12 @@ impl GridDoc {
     /// What cell `(r, c)` shows with formatting `fmt` (number formats and
     /// Scheme column formats applied), and whether that is a number — which
     /// Wrap Text leaves on one line, as Excel does.
-    pub(super) fn wrap_text(&self, r: usize, c: usize, fmt: CellFmt) -> (Cow<'_, str>, bool) {
+    pub(in crate::editor) fn wrap_text(
+        &self,
+        r: usize,
+        c: usize,
+        fmt: CellFmt,
+    ) -> (Cow<'_, str>, bool) {
         let value = self.shown_text(r, c);
         if let Some((text, numeric)) = fmt.num.and_then(|code| self.number_formatted(r, c, code)) {
             return (Cow::Owned(text), numeric);
@@ -87,7 +92,7 @@ impl GridDoc {
     /// Size `rows` (those about to be drawn) to fit their wrapped cells,
     /// leaving rows sized by hand alone. Returns whether any height changed
     /// (positions below it then moved).
-    pub(super) fn fit_wrapped_rows(
+    pub(in crate::editor) fn fit_wrapped_rows(
         &mut self,
         rows: impl IntoIterator<Item = usize>,
         m: Metrics,

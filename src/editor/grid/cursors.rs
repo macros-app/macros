@@ -13,8 +13,8 @@ use std::borrow::Cow;
 
 use gpui::Context;
 
-use super::grid::GridDoc;
-use super::*;
+use super::super::*;
+use super::GridDoc;
 use sheets::formula::refs::Axis;
 use sheets::grid::cmd::{Dir, GridCmd};
 use sheets::grid::view::{CellEdit, CellRange, Pos, Spread};
@@ -24,7 +24,7 @@ const MAX_CURSORS: usize = 10_000;
 
 impl GridDoc {
     /// Every cursor, the primary included, in reading order.
-    pub(super) fn all_cursors(&self) -> Vec<Pos> {
+    pub(in crate::editor) fn all_cursors(&self) -> Vec<Pos> {
         let mut all = self.view.cursors.clone();
         all.push(self.view.cursor);
         all.sort_unstable();
@@ -45,7 +45,10 @@ impl GridDoc {
 
     /// The multi-cursor commands, and a plain motion while there are extra
     /// cursors. `None` when `cmd` isn't one of those.
-    pub(super) fn apply_cursors(&mut self, cmd: GridCmd) -> Option<Result<(), Cow<'static, str>>> {
+    pub(in crate::editor) fn apply_cursors(
+        &mut self,
+        cmd: GridCmd,
+    ) -> Option<Result<(), Cow<'static, str>>> {
         use GridCmd::*;
         let several = !self.view.cursors.is_empty();
         Some(match cmd {
@@ -121,7 +124,7 @@ impl GridDoc {
 
     /// Commit moves `(dr, dc)` (Enter, Tab, …): with several cursors they all
     /// move, as a motion would.
-    pub(super) fn move_after_commit(&mut self, edit: &CellEdit, dr: isize, dc: isize) {
+    pub(in crate::editor) fn move_after_commit(&mut self, edit: &CellEdit, dr: isize, dc: isize) {
         let dir = match (dr.signum(), dc.signum()) {
             (1, _) => Some(Dir::Down),
             (-1, _) => Some(Dir::Up),
@@ -148,11 +151,11 @@ impl GridDoc {
     /// front of this cell's, `a` what was typed after it at its end; `c`, or
     /// an edit that changed the original text itself, sets the typed text.
     /// A formula moves with the cell, as copy-down moves it.
-    pub(super) fn spread_text(&self, e: &CellEdit, (r, c): Pos) -> String {
+    pub(in crate::editor) fn spread_text(&self, e: &CellEdit, (r, c): Pos) -> String {
         let shifted = || {
             let dr = r as isize - e.row as isize;
             let dc = c as isize - e.col as isize;
-            super::grid_formula::translated(&e.text, dr, dc)
+            super::formula::translated(&e.text, dr, dc)
         };
         match self.view.spread {
             Spread::Insert => match e.text.strip_suffix(e.original.as_str()) {
@@ -169,7 +172,7 @@ impl GridDoc {
 
     /// The cell writes committing edit `e` makes: its own cell, then each
     /// extra cursor's. Empty when a single-cursor edit changed nothing.
-    pub(super) fn commit_writes(&self, e: &CellEdit) -> Vec<(usize, usize, String)> {
+    pub(in crate::editor) fn commit_writes(&self, e: &CellEdit) -> Vec<(usize, usize, String)> {
         if self.view.cursors.is_empty() {
             if e.text == e.original {
                 return Vec::new();
@@ -217,7 +220,7 @@ impl GridDoc {
 
 impl Editor {
     /// `s` in a grid: ask for the regex to select cells by.
-    pub(super) fn grid_select_matching_prompt(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_select_matching_prompt(&mut self, cx: &mut Context<Self>) {
         self.open_minibuffer(
             "Select cells matching: ",
             MinibufferPurpose::GridSelectMatching,
@@ -227,11 +230,11 @@ impl Editor {
     }
 
     /// The `s` prompt's answer: a regex, smart case (as grid search).
-    pub(super) fn grid_select_matching(&mut self, pat: &str, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_select_matching(&mut self, pat: &str, cx: &mut Context<Self>) {
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
-        let smart = super::grid_ops::smart_case(pat);
+        let smart = super::ops::smart_case(pat);
         let re = match regex::Regex::new(&format!("{smart}{pat}")) {
             Ok(re) => re,
             Err(e) => return self.echo(format!("Bad regex: {e}"), cx),

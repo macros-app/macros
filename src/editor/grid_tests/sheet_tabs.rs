@@ -139,7 +139,8 @@ fn a_workbook_with_several_sheets_saves_them_all(cx: &mut TestAppContext) {
     assert_eq!(b1.value, XValue::Number(12.0));
     assert_eq!(read.sheets[2].cells[0].value, XValue::Number(7.0));
     // Reopened, sheet 2 holds the edit.
-    let l = super::grid_xlsx::load(&std::fs::read(&book).unwrap(), 1, &Default::default()).unwrap();
+    let l =
+        super::grid::xlsx::load(&std::fs::read(&book).unwrap(), 1, &Default::default()).unwrap();
     assert_eq!(l.wb.cell(SHEET, 0, 0), "6");
     // Saving from a sheet buffer (no file of its own) saves the workbook.
     scheme(&ed, cx, "(grid-set-cell 1 0 \"two\")");

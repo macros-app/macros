@@ -266,7 +266,7 @@ impl Editor {
                     e.2 = if mode == PasteMode::Values {
                         clip.values[i].clone()
                     } else {
-                        super::super::grid_formula::translated(
+                        super::formula::translated(
                             f,
                             e.0 as isize - *sr as isize,
                             e.1 as isize - *sc as isize,

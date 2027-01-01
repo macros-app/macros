@@ -2933,7 +2933,7 @@ impl Editor {
                 input,
             } => {
                 sheet_idx = sheet;
-                let stored = grid_formula::stored_input(&input);
+                let stored = grid::formula::stored_input(&input);
                 if sheets::formula::engine::is_formula(&stored) {
                     grid.had_formulas = true;
                 }

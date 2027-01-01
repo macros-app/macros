@@ -51,14 +51,7 @@ pub(super) struct ProseLineHit {
 impl ProseLineHit {
     /// Map a line-relative source byte offset into the concealed display string.
     pub fn to_display(&self, rel: usize) -> usize {
-        let mut hidden = 0usize;
-        for h in &self.holes {
-            if rel <= h.start {
-                break;
-            }
-            hidden += rel.min(h.end) - h.start;
-        }
-        rel.saturating_sub(hidden)
+        crate::element::range_to_display(rel, &self.holes)
     }
 
     /// Map a byte offset in the concealed display string back to a line-relative

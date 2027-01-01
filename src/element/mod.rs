@@ -29,6 +29,7 @@ use decorations::{
 };
 use gutter::{DiagnosticColors, GutterCfg, layout_gutter};
 pub use line_map::LineLayout;
+pub(crate) use line_map::range_to_display;
 use line_map::{
     char_col_byte_in, display_end, expand_tab_runs, expand_tabs, ghost_to_display,
     inject_ghost_run, punch_runs, remove_holes, tabs_to_display, to_display,

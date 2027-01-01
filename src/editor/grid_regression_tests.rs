@@ -134,8 +134,8 @@ fn scheme_writes_numbers_and_reports_bad_values(cx: &mut TestAppContext) {
 
 // ---- rendering ---------------------------------------------------------------
 
-use super::grid_element::GridElement;
-use super::grid_element::probe::{Probe, Seen};
+use super::grid::element::GridElement;
+use super::grid::element::probe::{Probe, Seen};
 use gpui::{point, px, size};
 use std::{cell::RefCell, rc::Rc};
 
@@ -584,7 +584,7 @@ fn regression_arrowing_back_through_a_formula_moves_the_caret(cx: &mut TestAppCo
 #[test]
 fn regression_unclosed_parens_quoted_sheet() {
     use sheets::formula::engine::store_formula;
-    let got = super::grid_formula::stored_input("=SUM('Q (1)'!A1:A3");
+    let got = super::grid::formula::stored_input("=SUM('Q (1)'!A1:A3");
     assert_eq!(got, store_formula("=SUM('Q (1)'!A1:A3)"));
 }
 

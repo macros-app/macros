@@ -1260,6 +1260,7 @@ impl Editor {
                 Err(format!("no pane {id} in active tab group"))
             }
         };
+        let is_split_right = matches!(op, LayoutOp::SplitRight { .. });
         match op {
             LayoutOp::SplitRight {
                 pane_id,
@@ -1269,26 +1270,8 @@ impl Editor {
                 file,
                 terminal,
                 target,
-            } => {
-                let (target_ws, default_pane) = self.resolve_tab_group_target(target)?;
-                let is_background = target_ws.is_some() && target_ws != self.active_tab_group_id();
-                let effective_pane = pane_id.or(default_pane);
-                self.with_target_tab_group(target_ws, cx, |ed, cx| {
-                    ed.mcp_split_pane(
-                        SplitAxis::Horizontal,
-                        effective_pane,
-                        ratio,
-                        buffer,
-                        new_buffer,
-                        file,
-                        terminal,
-                        is_background,
-                        target_ws,
-                        cx,
-                    )
-                })?;
             }
-            LayoutOp::SplitBelow {
+            | LayoutOp::SplitBelow {
                 pane_id,
                 ratio,
                 buffer,
@@ -1297,12 +1280,17 @@ impl Editor {
                 terminal,
                 target,
             } => {
+                let axis = if is_split_right {
+                    SplitAxis::Horizontal
+                } else {
+                    SplitAxis::Vertical
+                };
                 let (target_ws, default_pane) = self.resolve_tab_group_target(target)?;
                 let is_background = target_ws.is_some() && target_ws != self.active_tab_group_id();
                 let effective_pane = pane_id.or(default_pane);
                 self.with_target_tab_group(target_ws, cx, |ed, cx| {
                     ed.mcp_split_pane(
-                        SplitAxis::Vertical,
+                        axis,
                         effective_pane,
                         ratio,
                         buffer,

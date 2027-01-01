@@ -213,9 +213,7 @@ impl Editor {
                 let total = cells.len();
                 let edits: Vec<(usize, usize, String)> = cells
                     .into_iter()
-                    .filter_map(|(r, c, t)| {
-                        Some((r?, c?, super::super::grid_formula::stored_input(&t)))
-                    })
+                    .filter_map(|(r, c, t)| Some((r?, c?, super::formula::stored_input(&t))))
                     .collect();
                 if edits.len() < total {
                     error = Some(format!(
@@ -789,10 +787,10 @@ impl Editor {
             Recenter => return self.grid_recenter(cx),
             JumpToColumn => return self.grid_jump_to_column(cx),
             KillToRowEnd => return self.grid_kill_to_row_end(cx),
-            Upcase => return self.grid_change_case(super::super::grid_ops::CaseOp::Upper, cx),
-            Downcase => return self.grid_change_case(super::super::grid_ops::CaseOp::Lower, cx),
+            Upcase => return self.grid_change_case(super::ops::CaseOp::Upper, cx),
+            Downcase => return self.grid_change_case(super::ops::CaseOp::Lower, cx),
             Capitalize => {
-                return self.grid_change_case(super::super::grid_ops::CaseOp::Capitalize, cx);
+                return self.grid_change_case(super::ops::CaseOp::Capitalize, cx);
             }
             CopyDown => return self.grid_copy_down(flag, cx),
             FillDown => return self.grid_fill(Axis::Rows, cx),
@@ -968,7 +966,7 @@ impl Editor {
             return;
         };
         g.search = Some(pat.to_string());
-        let smart = super::super::grid_ops::smart_case(pat);
+        let smart = super::ops::smart_case(pat);
         let re = match regex::Regex::new(&format!("{smart}{pat}")) {
             Ok(re) => re,
             Err(e) => {

@@ -895,134 +895,23 @@ impl Workspace {
 
         let active_fg = if tab.dimmed { colors.dim } else { foreground };
         let glass = cx.global::<crate::settings::Settings>().liquid_glass();
-        if glass {
-            let (rest_rim, hover_rim, rest_fill, hover_fill) = if tab.active {
-                (
-                    crate::glass::active_tab_rim_gradient(tab_accent, dark, false),
-                    crate::glass::active_tab_rim_gradient(tab_accent, dark, true),
-                    crate::glass::active_tab_fill(pill_bg, tab_accent, dark, false),
-                    crate::glass::active_tab_fill(pill_bg, tab_accent, dark, true),
-                )
-            } else {
-                (
-                    gpui::transparent_black().into(),
-                    crate::glass::specular_rim_gradient(dark, crate::glass::RimIntensity::Rest)
-                        .opacity(0.75),
-                    gpui::transparent_black().into(),
-                    crate::glass::inactive_tab_hover_fill(pill_bg, dark),
-                )
-            };
-
-            let inner = div()
-                .size_full()
-                .pl(px(6.))
-                .pr(px(7.))
-                .rounded(px(7.))
-                .rounded_smoothing_ios()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.))
-                .bg(rest_fill)
-                .group_hover(tab_group.clone(), move |style| {
-                    style.bg(hover_fill).text_color(active_fg)
-                })
-                .child(icon_el)
-                .when(tab.unread, |d| d.child(Self::render_unread_dot(unread_dot)))
-                .child(label_el)
-                .child(trailing_slot);
-
-            let mut pill = div()
-                .id(("titlebar-buffer-tab", index))
-                .group(tab_group)
-                .relative()
-                .flex_none()
-                .w(px(TITLEBAR_TAB_WIDTH))
-                .h(px(32.))
-                .p(px(1.))
-                .rounded(px(8.))
-                .rounded_smoothing_ios()
-                .bg(rest_rim)
-                .text_size(px(12.5))
-                .font_weight(if tab.active {
-                    gpui::FontWeight::MEDIUM
-                } else {
-                    gpui::FontWeight::NORMAL
-                })
-                .text_color(if tab.active { active_fg } else { inactive_fg })
-                .cursor(gpui::CursorStyle::PointingHand)
-                .hover(move |style| style.bg(hover_rim))
-                .on_hover(cx.listener(move |this, &hovered, _window, cx| {
-                    if hovered {
-                        this.tab_popover_seq = this.tab_popover_seq.wrapping_add(1);
-                        this.tab_pill_hovered = Some(index);
-                        this.hovered_tab_popover = Some(index);
-                        cx.notify();
-                    } else if this.tab_pill_hovered == Some(index) {
-                        this.tab_pill_hovered = None;
-                        this.schedule_tab_hover_popover_close(cx);
-                        cx.notify();
-                    }
-                }))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |this, _ev, _window, cx| {
-                        this.dismiss_app_menu();
-                        this.dismiss_tab_hover_popover();
-                        this.editor.update(cx, |editor, cx| {
-                            editor.titlebar_tab_activate(&target_left, cx)
-                        });
-                        cx.stop_propagation();
-                    }),
-                )
-                .on_mouse_down(
-                    gpui::MouseButton::Right,
-                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
-                        this.dismiss_app_menu();
-                        this.dismiss_tab_hover_popover();
-                        let pos = ev.position;
-                        this.editor.update(cx, |editor, cx| {
-                            editor.titlebar_tab_open_context_menu(&target_right, pos, cx)
-                        });
-                        cx.stop_propagation();
-                    }),
-                )
-                .on_mouse_down(
-                    gpui::MouseButton::Middle,
-                    cx.listener(move |this, _ev, _window, cx| {
-                        this.dismiss_app_menu();
-                        this.dismiss_tab_hover_popover();
-                        this.editor
-                            .update(cx, |editor, cx| editor.titlebar_tab_close(&target_mid, cx));
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(bounds_tracker)
-                .child(inner);
-
-            if tab.active {
-                pill = pill.shadow(active_shadows);
-            }
-            return pill;
-        }
 
         let mut pill = div()
             .id(("titlebar-buffer-tab", index))
-            .group(tab_group)
+            .group(tab_group.clone())
             .relative()
             .flex_none()
             .w(px(TITLEBAR_TAB_WIDTH))
             .h(px(32.))
-            .pl(px(6.))
-            .pr(px(7.))
             .rounded(px(8.))
             .rounded_smoothing_ios()
-            .border_1()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.))
             .text_size(px(12.5))
+            .font_weight(if tab.active {
+                gpui::FontWeight::MEDIUM
+            } else {
+                gpui::FontWeight::NORMAL
+            })
+            .text_color(if tab.active { active_fg } else { inactive_fg })
             .cursor(gpui::CursorStyle::PointingHand)
             .on_hover(cx.listener(move |this, &hovered, _window, cx| {
                 if hovered {
@@ -1069,7 +958,64 @@ impl Workspace {
                     cx.stop_propagation();
                 }),
             )
-            .child(bounds_tracker)
+            .child(bounds_tracker);
+
+        if glass {
+            let (rest_rim, hover_rim, rest_fill, hover_fill) = if tab.active {
+                (
+                    crate::glass::active_tab_rim_gradient(tab_accent, dark, false),
+                    crate::glass::active_tab_rim_gradient(tab_accent, dark, true),
+                    crate::glass::active_tab_fill(pill_bg, tab_accent, dark, false),
+                    crate::glass::active_tab_fill(pill_bg, tab_accent, dark, true),
+                )
+            } else {
+                (
+                    gpui::transparent_black().into(),
+                    crate::glass::specular_rim_gradient(dark, crate::glass::RimIntensity::Rest)
+                        .opacity(0.75),
+                    gpui::transparent_black().into(),
+                    crate::glass::inactive_tab_hover_fill(pill_bg, dark),
+                )
+            };
+
+            let inner = div()
+                .size_full()
+                .pl(px(6.))
+                .pr(px(7.))
+                .rounded(px(7.))
+                .rounded_smoothing_ios()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .bg(rest_fill)
+                .group_hover(tab_group, move |style| {
+                    style.bg(hover_fill).text_color(active_fg)
+                })
+                .child(icon_el)
+                .when(tab.unread, |d| d.child(Self::render_unread_dot(unread_dot)))
+                .child(label_el)
+                .child(trailing_slot);
+
+            pill = pill
+                .p(px(1.))
+                .bg(rest_rim)
+                .hover(move |style| style.bg(hover_rim))
+                .child(inner);
+            if tab.active {
+                pill = pill.shadow(active_shadows);
+            }
+            return pill;
+        }
+
+        pill = pill
+            .pl(px(6.))
+            .pr(px(7.))
+            .border_1()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
             .child(icon_el)
             .when(tab.unread, |d| d.child(Self::render_unread_dot(unread_dot)))
             .child(label_el)
@@ -1085,8 +1031,6 @@ impl Workspace {
                 .bg(active_bg)
                 .border_color(active_border)
                 .shadow(active_shadows)
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(active_fg)
                 .hover(move |style| style.bg(active_hover_bg).border_color(active_hover_border));
         } else {
             let hover_bg = pill_bg.opacity(0.68);
@@ -1094,8 +1038,6 @@ impl Workspace {
             pill = pill
                 .bg(gpui::transparent_black())
                 .border_color(gpui::transparent_black())
-                .font_weight(gpui::FontWeight::NORMAL)
-                .text_color(inactive_fg)
                 .hover(move |style| {
                     style
                         .bg(hover_bg)
