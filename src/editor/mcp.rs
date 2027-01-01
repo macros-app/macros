@@ -1743,10 +1743,34 @@ impl Editor {
             BufferOp::Save { buffer } => {
                 let target = buffer.unwrap_or_else(|| self.active.name.clone());
                 if target == self.active.name {
-                    if self.active.path.is_none() && self.active.remote.is_none() {
-                        return Err(format!("buffer {target:?} is not visiting a file"));
+                    if self.active.remote.is_some() {
+                        self.save_buffer(cx);
+                        return Ok(format!("saved buffer {target:?}"));
                     }
-                    self.save_buffer(cx);
+                    let Some(path) = self.active.path.clone() else {
+                        return Err(format!("buffer {target:?} is not visiting a file"));
+                    };
+                    if crate::save::changed_on_disk(&path) {
+                        return Err(format!(
+                            "buffer {target:?} changed on disk since it was read"
+                        ));
+                    }
+                    self.run_hook_blocking("before-save-hook", cx);
+                    self.grid_commit_pending(cx);
+                    let bytes = self
+                        .active
+                        .save_bytes()
+                        .map_err(|e| format!("failed to prepare {target:?}: {e}"))?;
+                    crate::save::write_now(&path, &bytes)
+                        .map_err(|e| format!("save failed for {target:?}: {e}"))?;
+                    self.active.mark_saved();
+                    let uri = document_uri(&self.active);
+                    let id = self.active.id;
+                    self.lsp_did_save(&uri);
+                    self.rewatch_file(&path, cx);
+                    self.multiplexer_host_on_buffer_updated(id);
+                    self.run_hook("after-save-hook");
+                    cx.notify();
                     format!("saved buffer {target:?}")
                 } else {
                     let Some(idx) = self.inactive_index(&target) else {
@@ -1771,6 +1795,7 @@ impl Editor {
                     let uri = document_uri(doc);
                     let id = doc.id;
                     self.lsp_did_save(&uri);
+                    self.rewatch_file(&path, cx);
                     self.multiplexer_host_on_buffer_updated(id);
                     cx.notify();
                     format!("saved buffer {target:?}")
@@ -3310,6 +3335,42 @@ mod tests {
                 })
                 .is_err()
             );
+
+            // Save the active file-visiting buffer synchronously and report write errors.
+            let active_file = saved_file.with_file_name("active_saved.txt");
+            open_active(
+                e,
+                "active_saved.txt",
+                Some(active_file.clone()),
+                "active sync save\n",
+            );
+            e.active.modified = true;
+            ask(e, cx, |reply| {
+                McpRequest::ManageBuffer(BufferOp::Save { buffer: None }, reply)
+            })
+            .unwrap();
+            assert!(!e.active.modified);
+            assert_eq!(
+                std::fs::read_to_string(&active_file).unwrap(),
+                "active sync save\n"
+            );
+            let _ = std::fs::remove_file(&active_file);
+
+            // Active save failure (missing parent dir) surfaces as Err, not Ok.
+            let bad_path = saved_file
+                .parent()
+                .unwrap()
+                .join("definitely_nonexistent_dir_macros_mcp")
+                .join("bad.txt");
+            open_active(e, "bad.txt", Some(bad_path), "cannot save\n");
+            e.active.modified = true;
+            assert!(
+                ask(e, cx, |reply| {
+                    McpRequest::ManageBuffer(BufferOp::Save { buffer: None }, reply)
+                })
+                .is_err()
+            );
+            assert!(e.active.modified);
 
             // Save an inactive file-visiting buffer without changing active focus.
             open_active(

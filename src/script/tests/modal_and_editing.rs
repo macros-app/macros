@@ -1773,6 +1773,26 @@ fn modal_audit_operator_ranges_and_counts() {
         2,
         "3J joins three lines: {c:?}"
     );
+    // J and gJ at the last line before a trailing EOF newline must be no-ops.
+    let c = run("last line\n", 0, 0, "(evil-join-line)");
+    assert!(
+        c.is_empty(),
+        "J at EOF trailing newline must not delete trailing newline: {c:?}"
+    );
+    let c = run("last line\n", 0, 0, "(evil-join-line-no-space)");
+    assert!(
+        c.is_empty(),
+        "gJ at EOF trailing newline must not delete trailing newline: {c:?}"
+    );
+    // 5J on a 2-line file joins the 2 lines and keeps the trailing EOF newline.
+    let c = run("a\nb\n", 0, 5, "(evil-join-line)");
+    assert_eq!(
+        c.iter()
+            .filter(|c| matches!(c, C::ReplaceRegion { .. }))
+            .count(),
+        1,
+        "5J on 2 lines should only join once, keeping trailing EOF newline: {c:?}"
+    );
 
     // `join-line` pulls the next line up, but is a no-op on the last line
     // before a trailing EOF newline (must not turn `\n` into `" "`).
