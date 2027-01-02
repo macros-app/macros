@@ -163,30 +163,52 @@
 ;; x — delete the char under the cursor INTO the register (Vim `x` = `dl`), so a
 ;; following `p` can put it back. Char-wise; a no-op on an empty line.
 (define (evil-delete-char)
-  ;; 3x deletes up to 3 chars, never past the line end.
-  (let* ((b (line-bounds)) (eol (cadr b)) (p (point))
-         (e (let loop ((i p) (n (evil-count)))
-              (if (or (<= n 0) (>= i eol)) i (loop (grapheme-forward i) (- n 1))))))
-    (when (< p e)
-      (kill-region-between p e) (evil-set-charwise))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      ;; 3x deletes up to 3 chars, never past the line end.
+      (let* ((b (line-bounds)) (eol (min (point-max) (cadr b))) (p (point))
+             (e (let loop ((i p) (n (evil-count)))
+                  (if (or (<= n 0) (>= i eol)) i (loop (grapheme-forward i) (- n 1))))))
+        (when (< p e)
+          (kill-region-between p e) (evil-set-charwise)))))
+
+;; X — delete the char before the cursor INTO the register (Vim `X` = `dh`).
+;; Char-wise; never crosses past the start of the current line (or narrowing).
+(define (evil-delete-char-backward)
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((b (line-bounds)) (bol (max (point-min) (car b))) (p (point))
+             (s (let loop ((i p) (n (evil-count)))
+                  (if (or (<= n 0) (<= i bol)) i (loop (grapheme-backward i) (- n 1))))))
+        (when (< s p)
+          (kill-region-between s p) (evil-set-charwise)))))
 
 ;; D / d$ — delete to end of line.  C / c$ — change to end of line.
 (define (evil-delete-to-eol)
-  (set-mark) (move-end-of-line) (kill-region) (evil-set-charwise))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (begin (set-mark) (move-end-of-line) (kill-region) (evil-set-charwise))))
 (define (evil-change-to-eol)
-  (set-mark) (move-end-of-line) (kill-region) (evil-insert-state))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (begin (set-mark) (move-end-of-line) (kill-region) (evil-insert-state))))
 
 ;; cc / S / 3cc — change whole lines: clear their text (keeping one line) and
 ;; insert on it.
 (define (evil-change-line)
-  (let* ((r (evil-lines-range (evil-count))) (s (car r))
-         (e (if (list-ref r 2) (cadr r) (- (cadr r) 1))))
-    (when (< s e) (kill-region-between s e) (evil-set-linewise))
-    (goto-char s)
-    (evil-insert-state)))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((r (evil-lines-range (evil-count))) (s (car r))
+             (e (if (list-ref r 2) (cadr r) (- (cadr r) 1))))
+        (when (< s e) (kill-region-between s e) (evil-set-linewise))
+        (goto-char s)
+        (evil-insert-state))))
 
 ;; s — substitute the char under the cursor (delete it, then insert).
-(define (evil-substitute-char) (evil-delete-char) (evil-insert-state))
+(define (evil-substitute-char)
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (begin (evil-delete-char) (evil-insert-state))))
 
 ;; dw / db, cw / cb — word operators. `dw` runs to the next word start (Vim `w`,
 ;; trailing space included); `cw` stops at the word end (Vim treats `cw` as `ce`).
@@ -211,15 +233,17 @@
 ;; ~ — toggle the case of the char under the cursor; the replace leaves the
 ;; cursor on the next char, matching Vim's advance. Only cased letters change.
 (define (evil-toggle-case)
-  (let* ((b (line-bounds)) (eol (cadr b)) (p (point)))
-    (when (< p eol)
-      ;; One grapheme, not one byte: `(+ p 1)` inside a multibyte letter (é)
-      ;; read as "" and nothing changed. An uncased char just advances, as Vim.
-      (let* ((q (grapheme-forward p))
-             (c (buffer-substring p q)) (up (string-upcase c)) (dn (string-downcase c)))
-        (if (not (equal? up dn))
-            (replace-region p q (if (equal? c up) dn up))
-            (when (< q eol) (goto-char q)))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((b (line-bounds)) (eol (cadr b)) (p (point)))
+        (when (< p eol)
+          ;; One grapheme, not one byte: `(+ p 1)` inside a multibyte letter (é)
+          ;; read as "" and nothing changed. An uncased char just advances, as Vim.
+          (let* ((q (grapheme-forward p))
+                 (c (buffer-substring p q)) (up (string-upcase c)) (dn (string-downcase c)))
+            (if (not (equal? up dn))
+                (replace-region p q (if (equal? c up) dn up))
+                (when (< q eol) (goto-char q))))))))
 
 ;; J — join the next line onto this one, collapsing its leading indentation to a
 ;; single space (Vim `J`). Kept self-contained here (evil.scm doesn't require
@@ -234,31 +258,33 @@
         ""
         " ")))
 (define (evil-join-line)
-  (let* ((mx (point-max))
-         (joins (max 1 (- (evil-count) 1)))
-         ;; each join, top-down: (eol first-non-blank-of-next-line separator)
-         (spots (let loop ((pos (point)) (k joins) (acc '()))
-                  (let ((e (line-end-pos pos)))
-                    ;; Require a next line after `e`: a trailing newline at EOF
-                    ;; (`(+ e 1) == mx`) has nothing below it to join.
-                    (if (or (<= k 0) (>= (+ e 1) mx))
-                        (reverse acc)
-                        (let ((i (let skip ((i (+ e 1)))
-                                   (if (and (< i mx) (evil-blank-pos? i)) (skip (+ i 1)) i))))
-                          (loop (+ e 1) (- k 1)
-                                (cons (list e i (evil-join-sep e i mx)) acc))))))))
-    (when (not (null? spots))
-      (for-each (lambda (sp) (replace-region (car sp) (cadr sp) (list-ref sp 2)))
-                (reverse spots))
-      ;; Vim leaves the cursor at the last join point: its eol, shifted left by
-      ;; what the earlier joins removed.
-      (let loop ((ss spots) (removed 0))
-        (let ((sp (car ss)))
-          (if (null? (cdr ss))
-              (goto-char (- (car sp) removed))
-              (loop (cdr ss)
-                    (+ removed (- (- (cadr sp) (car sp))
-                                (string-length (list-ref sp 2)))))))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((mx (point-max))
+             (joins (max 1 (- (evil-count) 1)))
+             ;; each join, top-down: (eol first-non-blank-of-next-line separator)
+             (spots (let loop ((pos (point)) (k joins) (acc '()))
+                      (let ((e (line-end-pos pos)))
+                        ;; Require a next line after `e`: a trailing newline at EOF
+                        ;; (`(+ e 1) == mx`) has nothing below it to join.
+                        (if (or (<= k 0) (>= (+ e 1) mx))
+                            (reverse acc)
+                            (let ((i (let skip ((i (+ e 1)))
+                                       (if (and (< i mx) (evil-blank-pos? i)) (skip (+ i 1)) i))))
+                              (loop (+ e 1) (- k 1)
+                                    (cons (list e i (evil-join-sep e i mx)) acc))))))))
+        (when (not (null? spots))
+          (for-each (lambda (sp) (replace-region (car sp) (cadr sp) (list-ref sp 2)))
+                    (reverse spots))
+          ;; Vim leaves the cursor at the last join point: its eol, shifted left by
+          ;; what the earlier joins removed.
+          (let loop ((ss spots) (removed 0))
+            (let ((sp (car ss)))
+              (if (null? (cdr ss))
+                  (goto-char (- (car sp) removed))
+                  (loop (cdr ss)
+                        (+ removed (- (- (cadr sp) (car sp))
+                                    (string-length (list-ref sp 2))))))))))))
 
 ;; gq / gw — Vim's format operator: re-wrap text at *fill-column* (80 by
 ;; default), continuing indentation and comment leaders. The wrap engine
@@ -281,9 +307,11 @@
 ;; Visual gq: format the selected lines (the selection is rounded out to whole
 ;; lines; region-end is exclusive, so end-1 finds the last selected line).
 (define (evil-visual-fill)
-  (let ((rb (region-beginning)) (re (region-end)))
-    (when (and (>= rb 0) (< rb re))
-      (evil-fill-range (line-start-pos rb) (line-end-pos (max rb (- re 1))) #f)))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((rb (region-beginning)) (re (region-end)))
+        (when (and (>= rb 0) (< rb re))
+          (evil-fill-range (line-start-pos rb) (line-end-pos (max rb (- re 1))) #f))))
   (evil-normal-state))
 
 ;; --- paragraph motions ({ / }) ------------------------------------------------
@@ -298,18 +326,22 @@
 ;; gJ — join the next line up with NO space inserted (vim gJ): remove just the
 ;; newline, keeping the next line's indentation.
 (define (evil-join-line-no-space)
-  (let* ((b (line-bounds)) (e (cadr b)))
-    (when (< (+ e 1) (point-max)) (delete-region e (+ e 1)))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((b (line-bounds)) (e (cadr b)))
+        (when (< (+ e 1) (point-max)) (delete-region e (+ e 1))))))
 
 ;; --- visual p — paste over the selection ---------------------------------------
 ;; Replace the selection with the register: delete WITHOUT touching the kill
 ;; ring (delete-region, not kill-region), then paste before the collapsed
 ;; cursor. (Vim also yanks the replaced text; that nuance is skipped.)
 (define (evil-visual-paste)
-  (let ((rb (region-beginning)) (re (region-end)))
-    (when (and (>= rb 0) (< rb re))
-      (delete-region rb re)
-      (evil-paste-before)))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((rb (region-beginning)) (re (region-end)))
+        (when (and (>= rb 0) (< rb re))
+          (delete-region rb re)
+          (evil-paste-before))))
   (evil-normal-state))
 
 ;; --- q / @ — keyboard macros in registers -----------------------------------

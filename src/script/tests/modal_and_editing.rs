@@ -2976,4 +2976,126 @@ mod search_replace_tests {
             "yank should still work on read-only buffers: {yank_cmds:?}"
         );
     }
+
+    #[test]
+    fn evil_normal_x_backward_visual_case_cursor_read_only_and_collection_modes() {
+        let (e, _rx) = ScriptEngine::new();
+        let load_cmds: Vec<_> = crate::runtime::script_with_deps("evil")
+            .into_iter()
+            .flat_map(|s| e.eval(s).unwrap().commands)
+            .collect();
+
+        // `X` (shift-x) is bound in evil-normal and deletes backward by grapheme on the line.
+        assert!(load_cmds.iter().any(|c| matches!(
+            c,
+            EditorCommand::DefineKey(km, key, cmd)
+                if km == "evil-normal" && key == "shift-x" && cmd == "evil-delete-char-backward"
+        )));
+        let utf8 = "café🚀!\n";
+        let pos_after_rocket = "café🚀".len();
+        e.set_snapshot(EditorSnapshot {
+            text: Rope::from_str(utf8),
+            point: pos_after_rocket,
+            prefix_count: 2, // 2X deletes `é🚀`
+            ..Default::default()
+        });
+        let x_cmds = e.eval("(evil-delete-char-backward)").unwrap().commands;
+        assert!(
+            x_cmds.iter().any(|c| matches!(
+                c,
+                EditorCommand::KillRegionBetween { start, end }
+                    if *start == "caf".len() && *end == pos_after_rocket
+            )),
+            "2X should delete 'é🚀': {x_cmds:?}"
+        );
+
+        // Visual u / U / ~ park the cursor at the start of the folded selection.
+        e.set_snapshot(EditorSnapshot {
+            text: Rope::from_str("Hello World\n"),
+            point: 5,
+            region: Some((0, 5)),
+            ..Default::default()
+        });
+        let vu_cmds = e.eval("(evil-visual-downcase)").unwrap().commands;
+        assert!(
+            vu_cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::GotoChar(0))),
+            "visual u should park cursor at start of selection: {vu_cmds:?}"
+        );
+
+        // Visual & normal mutating helpers refuse read-only buffers without entering Insert.
+        e.set_snapshot(EditorSnapshot {
+            text: Rope::from_str("Hello World\nSecond\n"),
+            point: 5,
+            region: Some((0, 5)),
+            read_only: true,
+            ..Default::default()
+        });
+        for expr in [
+            "(evil-delete-char)",
+            "(evil-delete-char-backward)",
+            "(evil-delete-to-eol)",
+            "(evil-change-to-eol)",
+            "(evil-change-line)",
+            "(evil-substitute-char)",
+            "(evil-toggle-case)",
+            "(evil-join-line)",
+            "(evil-join-line-no-space)",
+            "(evil-visual-change)",
+            "(evil-visual-line-change)",
+            "(evil-visual-downcase)",
+            "(evil-visual-indent)",
+            "(evil-visual-outdent)",
+            "(evil-visual-join)",
+            "(evil-visual-fill)",
+            "(evil-visual-paste)",
+            "(evil-visual-replace-char)",
+            "(evil-block-replace-char)",
+        ] {
+            let cmds = e.eval(expr).unwrap().commands;
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, EditorCommand::Message(m) if m == "Buffer is read-only")),
+                "{expr} should report read-only: {cmds:?}"
+            );
+            assert!(
+                !cmds.iter().any(|c| matches!(
+                    c,
+                    EditorCommand::EvilInsertState
+                        | EditorCommand::KillRegion
+                        | EditorCommand::KillRegionBetween { .. }
+                        | EditorCommand::DeleteRegion { .. }
+                        | EditorCommand::ReplaceRegion { .. }
+                        | EditorCommand::ReadChar { .. }
+                )),
+                "{expr} must not enter insert, mutate, or prompt on read-only: {cmds:?}"
+            );
+        }
+
+        // Additional special buffers get evil-collection j/k (and plain-text modes get full motion).
+        for (km, key, target) in [
+            ("evil-normal:ediff-mode", "j", "next-line"),
+            ("evil-normal:vundo-mode", "j", "next-line"),
+            ("evil-normal:shell-output-mode", "j", "next-line"),
+            (
+                "evil-normal:shell-output-mode",
+                "shift-g",
+                "evil-goto-last-line",
+            ),
+            ("evil-normal:async-shell-mode", "k", "previous-line"),
+            ("evil-normal:diff-mode", "shift-g", "evil-goto-last-line"),
+            ("evil-normal:help-mode", "shift-g", "evil-goto-last-line"),
+            ("evil-normal:skim-source-mode", "w", "forward-word-start"),
+            ("evil-normal:plot-mode", "j", "next-line"),
+        ] {
+            assert!(
+                load_cmds.iter().any(|c| matches!(
+                    c,
+                    EditorCommand::DefineKey(m, k, t) if m == km && k == key && t == target
+                )),
+                "expected {key}->{target} in {km}"
+            );
+        }
+    }
 }

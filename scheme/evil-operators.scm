@@ -1020,11 +1020,18 @@
 
 ;; Visual-mode change (charwise selection's exact range) and case folding. Case
 ;; ops work the region text directly (builtins only) rather than via editing.scm.
-(define (evil-visual-change) (kill-region) (evil-set-charwise) (evil-insert-state))
+(define (evil-visual-change)
+  (if (buffer-read-only?)
+      (begin (message "Buffer is read-only") (evil-normal-state))
+      (begin (kill-region) (evil-set-charwise) (evil-insert-state))))
 (define (evil-visual-fold-case folder)
-  (let ((s (region-beginning)) (e (region-end)))
-    (when (and (>= s 0) (< s e))
-      (replace-region s e (folder (buffer-substring s e)))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((s (region-beginning)) (e (region-end)))
+        (when (and (>= s 0) (< s e))
+          (replace-region s e (folder (buffer-substring s e)))
+          ;; Vim parks the cursor at the start of the folded selection.
+          (goto-char s))))
   (evil-normal-state))
 (define (evil-visual-downcase)    (evil-visual-fold-case string-downcase))    ; u
 (define (evil-visual-upcase)      (evil-visual-fold-case string-upcase))      ; U
@@ -1032,49 +1039,65 @@
 ;; Visual-LINE change: drop the whole-line selection, then open a fresh line in
 ;; its place and insert (the selection already spans entire lines).
 (define (evil-visual-line-change)
-  ;; At EOF the kill already leaves an empty last line: insert there instead of
-  ;; opening another one above it.
-  (let ((eof (evil-visual-line-eof-start)))
-    (kill-region) (evil-set-linewise)
-    (if eof (evil-insert-state) (evil-open-above))))
+  (if (buffer-read-only?)
+      (begin (message "Buffer is read-only") (evil-normal-state))
+      ;; At EOF the kill already leaves an empty last line: insert there instead of
+      ;; opening another one above it.
+      (let ((eof (evil-visual-line-eof-start)))
+        (kill-region) (evil-set-linewise)
+        (if eof (evil-insert-state) (evil-open-above)))))
 
 ;; Visual `>` / `<` — shift the selected lines one indent step. Vim drops back to
 ;; Normal after a single shift (`3>` repeats instead, which the count prefix now
 ;; handles), so these end in normal state.
-(define (evil-visual-indent)  (indent-region)  (evil-normal-state))
-(define (evil-visual-outdent) (outdent-region) (evil-normal-state))
+(define (evil-visual-indent)
+  (if (buffer-read-only?) (message "Buffer is read-only") (indent-region))
+  (evil-normal-state))
+(define (evil-visual-outdent)
+  (if (buffer-read-only?) (message "Buffer is read-only") (outdent-region))
+  (evil-normal-state))
 
 ;; Visual `J` — join every selected line into one, collapsing each newline plus
 ;; the following indentation to a single space (vim `J` over a selection). One
 ;; replace-region over the whole selected line span, computed from the snapshot.
 (define (evil-visual-join)
-  (let ((rb (region-beginning)) (re (region-end)))
-    (when (and (>= rb 0) (< rb re))
-      (let* ((s (line-start-pos rb))
-             (e (line-end-pos (max rb (- re 1)))))
-        (when (< s e)
-          (replace-region s e
-            (replace-regexp-in-string "\n[ \t]*" " " (buffer-substring s e)))
-          (goto-char s)))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((rb (region-beginning)) (re (region-end)))
+        (when (and (>= rb 0) (< rb re))
+          (let* ((s (line-start-pos rb))
+                 (e (line-end-pos (max rb (- re 1)))))
+            (when (< s e)
+              (replace-region s e
+                (replace-regexp-in-string "\n[ \t]*" " " (buffer-substring s e)))
+              (goto-char s))))))
   (evil-normal-state))
 
 ;; Visual `r<char>` — overwrite EVERY character of the selection with the typed
 ;; char (vim). Newlines are preserved, so a multi-line selection keeps its
 ;; shape. Armed through the same `read-char` capture as normal-state `r`.
 (define (evil-visual-replace-dispatch ch)
-  (let ((rb (region-beginning)) (re (region-end)))
-    (when (and (>= rb 0) (< rb re))
-      (replace-region rb re
-        (list->string
-         (map (lambda (c) (if (equal? c #\newline) c (car (string->list ch))))
-              (string->list (buffer-substring rb re)))))
-      (goto-char rb)))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((rb (region-beginning)) (re (region-end)))
+        (when (and (>= rb 0) (< rb re))
+          (replace-region rb re
+            (list->string
+             (map (lambda (c) (if (equal? c #\newline) c (car (string->list ch))))
+                  (string->list (buffer-substring rb re)))))
+          (goto-char rb))))
   (evil-normal-state))
-(define (evil-visual-replace-char) (read-char "r-" 'evil-visual-replace-dispatch))
+(define (evil-visual-replace-char)
+  (if (buffer-read-only?)
+      (begin (message "Buffer is read-only") (evil-normal-state))
+      (read-char "r-" 'evil-visual-replace-dispatch)))
 ;; Block-wise `r` overwrites only the rectangle, not the stream between its
 ;; corners (the core walks the block's columns).
 (define (evil-block-replace-dispatch ch) (evil-block-replace ch))
-(define (evil-block-replace-char) (read-char "r-" 'evil-block-replace-dispatch))
+(define (evil-block-replace-char)
+  (if (buffer-read-only?)
+      (begin (message "Buffer is read-only") (evil-normal-state))
+      (read-char "r-" 'evil-block-replace-dispatch)))
 
 ;; Visual `l` stops on the line's last char (Vim), so repeated `l` can't creep
 ;; onto the line break and make `d` join lines. `$` still reaches it.

@@ -660,12 +660,17 @@ impl Editor {
         if range.is_empty() {
             return;
         }
+        if self.refuse_read_only(cx) {
+            return;
+        }
         // Vim `"_d`: the black hole register swallows the text.
         let reg = self.take_kill_register();
         if reg != Some('_') {
             // C-k/C-w/M-d also feed the OS clipboard.
             let killed = self.active.buffer.slice_to_string(range.clone());
             self.file_kill(registers::KillKind::Delete, reg, killed, false, cx);
+        } else {
+            self.vim.registers.clear_last_written();
         }
         self.delete_range(range, cx);
     }

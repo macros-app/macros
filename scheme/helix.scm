@@ -627,7 +627,9 @@
 (define (helix-collection-bind-readonly-motion mode)
   (modal-collection-bind-readonly-motion "helix-normal:" mode))
 (for-each helix-collection-bind-readonly-motion
-          (list "compile-mode" "grep-mode" "occur-mode"))
+          (list "compile-mode" "grep-mode" "occur-mode"
+                "diff-mode" "help-mode" "shell-output-mode"
+                "async-shell-mode" "skim-source-mode"))
 
 ;; helix-mode / helix-disable flip the modal state machine in the core; expose
 ;; them to M-x so they're discoverable like evil-mode. Opt in from your config

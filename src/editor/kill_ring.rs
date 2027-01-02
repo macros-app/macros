@@ -50,6 +50,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> bool {
         if reg == Some('_') {
+            self.vim.registers.clear_last_written();
             return false;
         }
         self.set_clipboard(&text, cx);
@@ -99,6 +100,7 @@ impl Editor {
         }
         let reg = self.take_kill_register();
         if reg == Some('_') {
+            self.vim.registers.clear_last_written();
             self.active.mark_active = false;
             return;
         }
