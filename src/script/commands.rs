@@ -808,6 +808,8 @@ pub enum EditorCommand {
     LoadTheme(String),
     /// Open (or focus) the native Settings OS window (`M-x settings` / `Cmd-,`).
     OpenSettings,
+    /// Control the native docked GPUI file tree explorer sidebar.
+    FileExplorer(crate::workspace::FileExplorerCommand),
     // Special (read-only, program-generated) buffers — the magit pattern.
     /// Render `text` into a read-only buffer `name` with major mode `mode` and
     /// per-line faces `(line, face)`, switching to it (creating it if needed,

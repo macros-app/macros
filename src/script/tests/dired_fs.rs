@@ -305,15 +305,47 @@ mod dired_subtree_lib {
                 if m == "fundamental" && s == key && x == cmd)
             })
         };
-        for key in ["ctrl-x ctrl-d", "ctrl-c t", "shift-cmd-e", "ctrl-shift-e"] {
+        for key in ["ctrl-x ctrl-d", "ctrl-c t"] {
             assert!(bound(key, "dired-sidebar"), "missing binding for {key}");
+        }
+        for key in ["shift-cmd-e", "ctrl-shift-e"] {
+            assert!(bound(key, "file-explorer"), "missing binding for {key}");
         }
         for key in ["cmd-b", "ctrl-shift-b"] {
             assert!(
-                bound(key, "dired-sidebar-toggle"),
+                bound(key, "file-explorer-toggle"),
                 "missing binding for {key}"
             );
         }
+        // Default `file-explorer` dispatches to the native GPUI sidebar;
+        // setting `file-explorer` to `"dired-sidebar"` routes to dired-sidebar.
+        let native_cmds = engine.eval("(file-explorer-toggle)").unwrap().commands;
+        assert!(native_cmds.iter().any(|c| matches!(
+            c,
+            EditorCommand::FileExplorer(crate::workspace::FileExplorerCommand::Toggle)
+        )));
+
+        engine.set_buffer_names(vec!["main.rs".into()]);
+        engine.set_snapshot(EditorSnapshot {
+            name: "main.rs".into(),
+            directory: ".".into(),
+            windows: vec![0],
+            selected_window: 0,
+            window_buffers: vec![(0, "main.rs".into())],
+            ..Default::default()
+        });
+        engine.set_options(std::collections::HashMap::from([(
+            "file-explorer".to_string(),
+            crate::settings::OptionValue::Str("dired-sidebar".to_string()),
+        )]));
+        let fallback_cmds = engine.eval("(file-explorer-toggle)").unwrap().commands;
+        assert!(
+            fallback_cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::SplitWindowRightRatio(_))),
+            "file-explorer=dired-sidebar must dispatch file-explorer-toggle to dired-sidebar"
+        );
+        engine.set_options(std::collections::HashMap::new());
         let registered = engine
             .eval(r#"(if (member "dired-sidebar-toggle" *interactive-commands*) "y" "n")"#)
             .unwrap()

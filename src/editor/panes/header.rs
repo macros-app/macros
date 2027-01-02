@@ -4,8 +4,8 @@ use gpui::ColorExt;
 
 use super::super::*;
 
-/// Delay before showing a hover tooltip on a buffer-title icon button.
-pub(super) const PANE_ICON_TOOLTIP_DELAY: Duration = Duration::from_millis(350);
+/// Delay before showing a hover tooltip on a header icon button.
+pub(crate) const PANE_ICON_TOOLTIP_DELAY: Duration = Duration::from_millis(350);
 
 /// Theme-aware tooltip pill shown when hovering a buffer-title icon.
 struct IconTooltip {
@@ -52,13 +52,13 @@ impl gpui::Render for IconTooltip {
     }
 }
 
-fn pane_icon_tooltip(
+pub(crate) fn pane_icon_tooltip(
     label: &'static str,
 ) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
     pane_text_tooltip(SharedString::from(label))
 }
 
-fn pane_text_tooltip(
+pub(crate) fn pane_text_tooltip(
     label: SharedString,
 ) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
     move |_window, cx| {

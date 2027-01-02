@@ -6,8 +6,7 @@ mod layout;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-use header::PANE_ICON_TOOLTIP_DELAY;
+pub(crate) use header::{PANE_ICON_TOOLTIP_DELAY, pane_icon_tooltip, pane_text_tooltip};
 pub use layout::SplitAxis;
 pub(in crate::editor) use layout::{Child, Dir, WindowLayout, drop_zone_for_point, union_bounds};
 

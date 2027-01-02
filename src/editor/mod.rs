@@ -90,6 +90,7 @@ mod narrow_tests;
 mod net;
 mod overlays;
 mod panes;
+pub(crate) use panes::{PANE_ICON_TOOLTIP_DELAY, pane_icon_tooltip, pane_text_tooltip};
 mod process;
 mod prose_element;
 mod prosebuf;
@@ -907,6 +908,8 @@ pub struct Editor {
     /// second visit of the same file meanwhile is dropped instead of racing
     /// to create a duplicate buffer.
     pending_opens: HashSet<PathBuf>,
+    /// Native file explorer actions queued from Scheme for the owning Workspace.
+    pending_file_explorer: Vec<crate::workspace::FileExplorerCommand>,
     /// Other open buffers (snapshots), most-recently-used last.
     inactive: Vec<Document>,
 
@@ -1997,6 +2000,7 @@ impl Editor {
                 crate::runtime::home_dir(),
             ),
             pending_opens: HashSet::new(),
+            pending_file_explorer: Vec::new(),
             inactive: Vec::new(),
             lsp_commands: HashMap::new(),
             lsp_init_options: HashMap::new(),
@@ -2259,6 +2263,89 @@ impl Editor {
         // frame (not only after the first keystroke). No-op when blinking is off.
         editor.schedule_blink(cx);
         editor
+    }
+
+    /// Drain any native file explorer commands queued by Scheme.
+    pub(crate) fn take_file_explorer_commands(
+        &mut self,
+    ) -> Vec<crate::workspace::FileExplorerCommand> {
+        std::mem::take(&mut self.pending_file_explorer)
+    }
+
+    /// Path of the active buffer if it visits a local file.
+    pub(crate) fn active_file_path(&self) -> Option<PathBuf> {
+        self.active.path.clone()
+    }
+
+    /// Active file's directory (or the editor's startup cwd if fileless).
+    pub(crate) fn active_file_or_cwd(&self) -> PathBuf {
+        self.active
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| self.active_terminal_cwd())
+            .unwrap_or_else(|| PathBuf::from(&self.process_cwd))
+    }
+
+    /// Open a file chosen in the native file tree explorer (optionally in a
+    /// new right split).
+    pub(crate) fn open_file_from_explorer(
+        &mut self,
+        path: &str,
+        split_right: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if split_right {
+            self.split_window(panes::SplitAxis::Horizontal, cx);
+        }
+        self.find_file_in_current_pane(path, cx);
+    }
+
+    /// Update open buffers and LSP handles after the explorer renames a path.
+    pub(crate) fn retarget_moved_path_from_explorer(
+        &mut self,
+        old: &str,
+        new: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.retarget_file_buffers(old, new, cx);
+    }
+
+    /// Highest diagnostic severity (`1` = Error, `2` = Warning) per file path
+    /// and rolled up onto every ancestor folder up to `root`.
+    pub(crate) fn file_diagnostic_severities(&self, root: &Path) -> HashMap<PathBuf, u8> {
+        let mut out: HashMap<PathBuf, u8> = HashMap::new();
+        for (uri, diags) in &self.diagnostics {
+            let mut sev: Option<u8> = None;
+            for d in diags {
+                let s = match d.severity {
+                    lsp::Severity::Error => 1,
+                    lsp::Severity::Warning => 2,
+                    _ => continue,
+                };
+                sev = Some(sev.map_or(s, |prev| prev.min(s)));
+            }
+            let Some(sev) = sev else {
+                continue;
+            };
+            let raw_path = PathBuf::from(crate::lsp::uri_to_path(uri));
+            let canonical = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+            out.entry(canonical.clone())
+                .and_modify(|prev| *prev = (*prev).min(sev))
+                .or_insert(sev);
+            let mut anc = canonical.parent();
+            while let Some(dir) = anc {
+                out.entry(dir.to_path_buf())
+                    .and_modify(|prev| *prev = (*prev).min(sev))
+                    .or_insert(sev);
+                if dir == root {
+                    break;
+                }
+                anc = dir.parent();
+            }
+        }
+        out
     }
 
     /// Apply what a dispatched script sent back: commands + echo, or refreshed
@@ -3258,6 +3345,11 @@ static FS_WATCHER_SUPPRESSED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 pub(crate) fn set_fs_watcher_suppressed(suppressed: bool) {
     FS_WATCHER_SUPPRESSED.store(suppressed, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn fs_watcher_suppressed() -> bool {
+    FS_WATCHER_SUPPRESSED.load(Ordering::SeqCst)
 }
 
 /// Shared test-context bootstrap for every `#[gpui::test]` setup helper:

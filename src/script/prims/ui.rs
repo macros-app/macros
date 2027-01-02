@@ -60,6 +60,30 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     }
     // `(open-settings)` — open (or focus) the native Settings GUI window.
     register_nullary(reg, queue, "open-settings", EditorCommand::OpenSettings);
+    // Native GPUI file tree explorer primitives.
+    register_nullary(
+        reg,
+        queue,
+        "file-explorer-toggle-native",
+        EditorCommand::FileExplorer(crate::workspace::FileExplorerCommand::Toggle),
+    );
+    register_nullary(
+        reg,
+        queue,
+        "file-explorer-focus-native",
+        EditorCommand::FileExplorer(crate::workspace::FileExplorerCommand::Focus),
+    );
+    register_nullary(
+        reg,
+        queue,
+        "file-explorer-reveal-native",
+        EditorCommand::FileExplorer(crate::workspace::FileExplorerCommand::RevealActive),
+    );
+    register_unary(reg, queue, "file-explorer-open-root", |dir: String| {
+        EditorCommand::FileExplorer(crate::workspace::FileExplorerCommand::OpenRoot(
+            std::path::PathBuf::from(crate::util::expand_tilde(dir.trim())),
+        ))
+    });
     // `(register-tab-icon name path light-path squircle modes buffers buffer-prefixes extensions tier)`
     // Backing primitive for Scheme's `(define-icon …)`. Registers a custom
     // raster icon (PNG/WebP/JPEG/GIF) for title-bar tabs, buffer headers, the

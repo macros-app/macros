@@ -173,6 +173,26 @@ impl MenuBarStyle {
     }
 }
 
+/// The `file-explorer` option: which file tree opens for `Cmd+B` / `Cmd+Shift+E`
+/// and **View → Toggle File Explorer**.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FileExplorerStyle {
+    /// Modern docked, resizable native GPUI file tree sidebar (default).
+    #[default]
+    Native,
+    /// Classic Emacs `dired-sidebar` special buffer.
+    DiredSidebar,
+}
+
+/// The `file-explorer-position` option: which side of the workspace the native
+/// file tree explorer docks to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FileExplorerPosition {
+    #[default]
+    Left,
+    Right,
+}
+
 /// The declared type of an option (the family it belongs to). Per-mode options
 /// like `line-numbers:dired-sidebar-mode` take their type from the base name.
 #[derive(Clone, Copy)]
@@ -317,6 +337,9 @@ const OPTIONS: &[OptionSpec] = &[
     flag("scroll-bar", true),
     text("mode-line-position", "top"),
     text("menu-bar-style", "compact"),
+    text("file-explorer", "native"),
+    text("file-explorer-position", "left"),
+    flag("file-explorer-show-hidden", true),
     flag("buffer-bevel", false),
     flag("liquid-glass", true),
     float("title-bar-opacity", -1.0, Some(0.0), Some(1.0)),
@@ -1098,6 +1121,40 @@ impl Settings {
         }
     }
 
+    /// Which file tree opens for `Cmd+B` / `Cmd+Shift+E` (`"native"` default,
+    /// or `"dired-sidebar"`).
+    pub fn file_explorer_style(&self) -> FileExplorerStyle {
+        match self
+            .str_of(const { spec("file-explorer") })
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "dired-sidebar" | "dired" => FileExplorerStyle::DiredSidebar,
+            _ => FileExplorerStyle::Native,
+        }
+    }
+
+    /// Which edge of the workspace the native file explorer docks to
+    /// (`"left"` default, or `"right"`).
+    pub fn file_explorer_position(&self) -> FileExplorerPosition {
+        match self
+            .str_of(const { spec("file-explorer-position") })
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "right" => FileExplorerPosition::Right,
+            _ => FileExplorerPosition::Left,
+        }
+    }
+
+    /// Whether dotfiles (`.gitignore`, `.env`, …) are shown (dimmed) in the
+    /// native file explorer (`file-explorer-show-hidden`, default `true`).
+    pub fn file_explorer_show_hidden(&self) -> bool {
+        self.bool_of(const { spec("file-explorer-show-hidden") })
+    }
+
     /// How completion candidates are presented: `"popup"` (default) or `"minibuffer"`.
     pub fn completion_style(&self) -> CompletionStyle {
         match self.str_of(const { spec("completion-style") }) {
@@ -1639,5 +1696,36 @@ mod tests {
             s.get_raw("custom-spaces"),
             Some(OptionValue::Str(v)) if v == " keep "
         ));
+    }
+
+    #[test]
+    fn file_explorer_options_defaults_and_parsing() {
+        let mut s = Settings::default();
+        assert_eq!(s.file_explorer_style(), super::FileExplorerStyle::Native);
+        assert_eq!(
+            s.file_explorer_position(),
+            super::FileExplorerPosition::Left
+        );
+        assert!(s.file_explorer_show_hidden());
+
+        s.set(
+            "file-explorer".into(),
+            OptionValue::Str("dired-sidebar".into()),
+        );
+        s.set(
+            "file-explorer-position".into(),
+            OptionValue::Str("right".into()),
+        );
+        s.set("file-explorer-show-hidden".into(), OptionValue::Bool(false));
+
+        assert_eq!(
+            s.file_explorer_style(),
+            super::FileExplorerStyle::DiredSidebar
+        );
+        assert_eq!(
+            s.file_explorer_position(),
+            super::FileExplorerPosition::Right
+        );
+        assert!(!s.file_explorer_show_hidden());
     }
 }
