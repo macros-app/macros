@@ -268,6 +268,7 @@
       ("ctrl-c =" grid-autofit-column)
       ;; Emacs habits.
       ("ctrl-x h" grid-select-all)
+      ("ctrl-x u" grid-undo)
       ("ctrl-x ctrl-x" grid-exchange-point-and-mark)
       ("ctrl-l" grid-recenter)
       ("ctrl-r" grid-search-backward)

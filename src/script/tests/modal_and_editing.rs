@@ -3145,4 +3145,143 @@ mod search_replace_tests {
             );
         }
     }
+
+    /// Standard Emacs `C-x h` / `C-x u` bindings, read-only guards on Emacs
+    /// editing commands, and narrowing bounds for whitespace/line commands.
+    #[test]
+    fn emacs_fundamental_bindings_read_only_and_narrowing() {
+        let (e, _rx) = ScriptEngine::new();
+        let mut load_cmds = Vec::new();
+        for src in crate::runtime::startup_scripts() {
+            load_cmds.extend(e.eval(src).unwrap().commands);
+        }
+        for (km, key, target) in [
+            ("fundamental", "ctrl-x h", "mark-whole-buffer"),
+            ("fundamental", "ctrl-x u", "undo"),
+            ("grid-mode", "ctrl-x u", "grid-undo"),
+        ] {
+            assert!(
+                load_cmds.iter().any(|c| matches!(
+                    c,
+                    EditorCommand::DefineKey(m, k, t) if m == km && k == key && t == target
+                )),
+                "expected {key}->{target} in {km}"
+            );
+        }
+
+        // Read-only guards across Emacs Scheme editing commands.
+        e.set_snapshot(EditorSnapshot {
+            name: "ro.scm".into(),
+            text: Rope::from_str("foo bar\n  baz\nfoobar\n"),
+            point: 3,
+            read_only: true,
+            ..Default::default()
+        });
+        for expr in [
+            "(join-line)",
+            "(zap-to-char)",
+            "(transpose-lines)",
+            "(upcase-word)",
+            "(downcase-word)",
+            "(capitalize-word)",
+            "(transpose-words)",
+            "(just-one-space)",
+            "(delete-blank-lines)",
+            "(fill-paragraph)",
+            "(comment-dwim)",
+            "(transpose-sexps)",
+            "(delete-horizontal-space)",
+            "(kill-whole-line)",
+            "(indent-rigidly)",
+            "(dabbrev-expand)",
+            "(insert-char)",
+            "(query-replace)",
+        ] {
+            let cmds = e.eval(expr).unwrap().commands;
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, EditorCommand::Message(m) if m == "Buffer is read-only")),
+                "{expr} must echo read-only: {cmds:?}"
+            );
+            assert!(
+                !cmds.iter().any(|c| matches!(
+                    c,
+                    EditorCommand::ReplaceRegion { .. }
+                        | EditorCommand::DeleteRegion { .. }
+                        | EditorCommand::KillRegionBetween { .. }
+                        | EditorCommand::GotoChar(_)
+                        | EditorCommand::SetRegion { .. }
+                        | EditorCommand::ReadString { .. }
+                        | EditorCommand::ReadKeyStart { .. }
+                        | EditorCommand::Helm { .. }
+                )),
+                "{expr} must not edit, move point, or prompt on read-only: {cmds:?}"
+            );
+        }
+
+        // Narrowing bounds: just-one-space, delete-horizontal-space,
+        // kill-whole-line, delete-trailing-whitespace, delete-duplicate-lines
+        // must never emit edits outside [point-min, point-max].
+        e.set_snapshot(EditorSnapshot {
+            name: "nar.txt".into(),
+            text: Rope::from_str("   hello   world\n"),
+            point: 3,
+            narrow: Some((3, 16)),
+            ..Default::default()
+        });
+        let cmds = e.eval("(just-one-space)").unwrap().commands;
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                EditorCommand::ReplaceRegion { start: 3, end: 3, text } if text == " "
+            )),
+            "just-one-space must stop at point-min=3: {cmds:?}"
+        );
+
+        e.set_snapshot(EditorSnapshot {
+            name: "nar2.txt".into(),
+            text: Rope::from_str("TOP\nonly\nBOT\n"),
+            point: 4,
+            narrow: Some((4, 8)),
+            ..Default::default()
+        });
+        let cmds = e.eval("(kill-whole-line)").unwrap().commands;
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, EditorCommand::KillRegionBetween { start: 4, end: 8 })),
+            "kill-whole-line must not reach before point-min=4: {cmds:?}"
+        );
+
+        e.set_snapshot(EditorSnapshot {
+            name: "nar3.txt".into(),
+            text: Rope::from_str("TOP   \nmid   \nBOT   \n"),
+            point: 7,
+            narrow: Some((7, 14)),
+            ..Default::default()
+        });
+        let cmds = e.eval("(delete-trailing-whitespace)").unwrap().commands;
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                EditorCommand::ReplaceRegion { start: 7, end: 14, text } if text == "mid\n"
+            )),
+            "delete-trailing-whitespace must stay within narrowing 7..14: {cmds:?}"
+        );
+
+        e.set_snapshot(EditorSnapshot {
+            name: "nar4.txt".into(),
+            text: Rope::from_str("dup\ndup\na\na\ndup\n"),
+            point: 8,
+            narrow: Some((8, 12)),
+            ..Default::default()
+        });
+        let cmds = e.eval("(delete-duplicate-lines)").unwrap().commands;
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                EditorCommand::ReplaceRegion { start: 8, end: 12, text } if text == "a\n"
+            )),
+            "delete-duplicate-lines must stay within narrowing 8..12: {cmds:?}"
+        );
+    }
 }

@@ -49,63 +49,76 @@
 
 ;; --- join-line (M-^): pull the next line up, collapsing indentation to a space.
 (define (join-line)
-  (let* ((b (line-bounds)) (e (cadr b)) (mx (point-max)))
-    ;; Require a next line after `e`: a trailing newline at EOF (`(+ e 1) == mx`)
-    ;; has nothing below it and must not turn into a trailing space.
-    (when (< (+ e 1) mx)
-      (let loop ((i (+ e 1)))
-        (if (and (< i mx)
-                 (let ((c (buffer-substring i (+ i 1)))) (or (equal? c " ") (equal? c "\t"))))
-            (loop (+ i 1))
-            (replace-region e i " "))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((b (line-bounds)) (e (cadr b)) (mx (point-max)))
+        ;; Require a next line after `e`: a trailing newline at EOF (`(+ e 1) == mx`)
+        ;; has nothing below it and must not turn into a trailing space.
+        (when (< (+ e 1) mx)
+          (let loop ((i (+ e 1)))
+            (if (and (< i mx)
+                     (let ((c (buffer-substring i (+ i 1)))) (or (equal? c " ") (equal? c "\t"))))
+                (loop (+ i 1))
+                (replace-region e i " ")))))))
 
 ;; --- zap-to-char (M-z): delete from point up to and including a character ----
-(define (zap-to-char) (read-string "Zap to char: " 'zap-to-char-finish))
+(define (zap-to-char)
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (read-string "Zap to char: " 'zap-to-char-finish)))
 (define (zap-to-char-finish s)
-  (when (> (string-length s) 0)
-    ;; Through the WHOLE target char: `(+ idx 1)` stopped inside a multibyte
-    ;; char (é), which floored back and left it in place.
-    (let* ((ch (substring s 0 1)) (idx (search-forward ch)))
-      (when (>= idx 0) (delete-region (point) (+ idx (utf8-length ch)))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (when (> (string-length s) 0)
+        ;; Through the WHOLE target char: `(+ idx 1)` stopped inside a multibyte
+        ;; char (é), which floored back and left it in place.
+        (let* ((ch (substring s 0 1)) (idx (search-forward ch)))
+          (when (>= idx 0) (delete-region (point) (+ idx (utf8-length ch))))))))
 
 ;; --- transpose-lines (C-x C-t): swap this line with the previous -------------
 (define (transpose-lines)
-  (let* ((b (line-bounds)) (cur-s (car b)) (cur-e (cadr b)))
-    (when (> cur-s (point-min))
-      (let* ((prev-e (- cur-s 1))                 ; the newline before this line
-             (prev-s (line-start-before prev-e)))
-        (replace-region prev-s cur-e
-                        (string-append (buffer-substring cur-s cur-e) "\n"
-                                       (buffer-substring prev-s prev-e)))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((b (line-bounds)) (cur-s (car b)) (cur-e (cadr b)))
+        (when (> cur-s (point-min))
+          (let* ((prev-e (- cur-s 1))                 ; the newline before this line
+                 (prev-s (line-start-before prev-e)))
+            (replace-region prev-s cur-e
+                            (string-append (buffer-substring cur-s cur-e) "\n"
+                                           (buffer-substring prev-s prev-e))))))))
 
 ;; --- word case (M-u / M-l / M-c) ----------------------------------------------
 ;; Fold from point to the end of the word and move there (Emacs semantics);
 ;; with an active region, fold the region instead.
 (define (fold-word folder)
-  (if (region-active?)
-      (let ((s (region-beginning)) (e (region-end)))
-        (when (< s e)
-          (replace-region s e (folder (buffer-substring s e)))))
-      (let* ((p (point)) (e (word-forward p)))
-        (when (> e p)
-          (let ((folded (folder (buffer-substring p e))))
-            (replace-region p e folded)
-            (goto-char (+ p (utf8-length folded))))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (if (region-active?)
+          (let ((s (region-beginning)) (e (region-end)))
+            (when (< s e)
+              (replace-region s e (folder (buffer-substring s e)))))
+          (let* ((p (point)) (e (word-forward p)))
+            (when (> e p)
+              (let ((folded (folder (buffer-substring p e))))
+                (replace-region p e folded)
+                (goto-char (+ p (utf8-length folded)))))))))
 (define (upcase-word)     (fold-word string-upcase))
 (define (downcase-word)   (fold-word string-downcase))
 (define (capitalize-word) (fold-word capitalize-token))
 
 ;; --- transpose-words (M-t): swap the words around point ----------------------
 (define (transpose-words)
-  (let* ((p (point))
-         (e2 (word-forward p)) (s2 (word-backward e2))
-         (s1 (word-backward s2)) (e1 (word-forward s1)))
-    (when (and (< s1 e1) (< s2 e2) (<= e1 s2) (< s1 s2))
-      (replace-region s1 e2
-                      (string-append (buffer-substring s2 e2)
-                                     (buffer-substring e1 s2)
-                                     (buffer-substring s1 e1)))
-      (goto-char e2))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((p (point))
+             (e2 (word-forward p)) (s2 (word-backward e2))
+             (s1 (word-backward s2)) (e1 (word-forward s1)))
+        (when (and (< s1 e1) (< s2 e2) (<= e1 s2) (< s1 s2))
+          (replace-region s1 e2
+                          (string-append (buffer-substring s2 e2)
+                                         (buffer-substring e1 s2)
+                                         (buffer-substring s1 e1)))
+          (goto-char e2)))))
 
 ;; --- back-to-indentation (M-m): point to the line's first non-blank ----------
 (define (back-to-indentation)
@@ -129,39 +142,45 @@
 
 ;; --- just-one-space (M-SPC): collapse whitespace around point to one space ---
 (define (just-one-space)
-  (let* ((mx (point-max))
-         (blank? (lambda (i)
-                   (let ((c (buffer-substring i (+ i 1))))
-                     (or (equal? c " ") (equal? c "\t")))))
-         (s (let loop ((i (point))) (if (and (> i 0) (blank? (- i 1))) (loop (- i 1)) i)))
-         (e (let loop ((i (point))) (if (and (< i mx) (blank? i)) (loop (+ i 1)) i))))
-    (replace-region s e " ")))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((lo (point-min))
+             (mx (point-max))
+             (blank? (lambda (i)
+                       (let ((c (buffer-substring i (+ i 1))))
+                         (or (equal? c " ") (equal? c "\t")))))
+             (s (let loop ((i (point))) (if (and (> i lo) (blank? (- i 1))) (loop (- i 1)) i)))
+             (e (let loop ((i (point))) (if (and (< i mx) (blank? i)) (loop (+ i 1)) i))))
+        (replace-region s e " "))))
 
 ;; --- delete-blank-lines (C-x C-o) ---------------------------------------------
 ;; On a blank line: collapse the surrounding run of blank lines to one (delete
 ;; it entirely if it's already a single blank line). On a non-blank line:
 ;; delete any blank lines that follow (Emacs semantics).
 (define (delete-blank-lines)
-  (let* ((mx (point-max))
-         ;; end of the blank run whose first blank line starts at `i` — the
-         ;; offset just past the last blank line's newline.
-         (run-end (lambda (i)
-                    (let loop ((ls i))
-                      (let ((next (+ (line-end-pos ls) 1)))
-                        (cond ((> next mx) mx)
-                              ((and (< next mx) (blank-line-at? next)) (loop next))
-                              (else next)))))))
-    (if (blank-line-at? (point))
-        (let* ((s (let loop ((ls (line-start-pos (point))))
-                    (if (and (> ls 0) (blank-line-at? (- ls 1)))
-                        (loop (line-start-pos (- ls 1)))
-                        ls)))
-               (e (run-end s)))
-          ;; One blank line → remove it; a run → leave a single blank line.
-          (replace-region s e (if (> e (min mx (+ (line-end-pos s) 1))) "\n" "")))
-        (let ((next (+ (line-end-pos (point)) 1)))
-          (when (and (< next mx) (blank-line-at? next))
-            (delete-region next (run-end next)))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((lo (point-min))
+             (mx (point-max))
+             ;; end of the blank run whose first blank line starts at `i` — the
+             ;; offset just past the last blank line's newline.
+             (run-end (lambda (i)
+                        (let loop ((ls i))
+                          (let ((next (+ (line-end-pos ls) 1)))
+                            (cond ((> next mx) mx)
+                                  ((and (< next mx) (blank-line-at? next)) (loop next))
+                                  (else next)))))))
+        (if (blank-line-at? (point))
+            (let* ((s (let loop ((ls (line-start-pos (point))))
+                        (if (and (> ls lo) (blank-line-at? (- ls 1)))
+                            (loop (max lo (line-start-pos (- ls 1))))
+                            ls)))
+                   (e (run-end s)))
+              ;; One blank line → remove it; a run → leave a single blank line.
+              (replace-region s e (if (> e (min mx (+ (line-end-pos s) 1))) "\n" "")))
+            (let ((next (+ (line-end-pos (point)) 1)))
+              (when (and (< next mx) (blank-line-at? next))
+                (delete-region next (run-end next))))))))
 
 ;; --- fill-paragraph (M-q): re-wrap text to *fill-column* ---------------------
 ;; With an active region every paragraph in it is re-wrapped (fill-region);
@@ -169,19 +188,22 @@
 ;; (fill-string / fill-text, indentation- and comment-leader-aware) and
 ;; *fill-column* live in core.scm so the evil/helix gq operators share them.
 (define (fill-region)
-  (let* ((r (region-or (point) (point)))
-         (s (line-start-pos (car r)))
-         (e (line-end-pos (max (car r) (- (cadr r) 1)))))
-    (when (< s e)
-      (replace-region s e (fill-text (buffer-substring s e) (effective-fill-column))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((r (region-or (point) (point)))
+             (s (line-start-pos (car r)))
+             (e (line-end-pos (max (car r) (- (cadr r) 1)))))
+        (when (< s e)
+          (replace-region s e (fill-text (buffer-substring s e) (effective-fill-column)))))))
 (define (fill-paragraph)
-  (if (region-active?)
-      (fill-region)
-      (let ((b (paragraph-bounds (point))))
-        (when b
-          (replace-region (car b) (cadr b)
-                          (fill-string (buffer-substring (car b) (cadr b))
-                                       (effective-fill-column)))))))
+  (cond ((buffer-read-only?) (message "Buffer is read-only"))
+        ((region-active?) (fill-region))
+        (else
+         (let ((b (paragraph-bounds (point))))
+           (when b
+             (replace-region (car b) (cadr b)
+                             (fill-string (buffer-substring (car b) (cadr b))
+                                          (effective-fill-column))))))))
 
 ;; M-x set-fill-column — read a new wrap column. (Emacs's C-x f; that chord is
 ;; find-file here, so M-x only.)
@@ -196,18 +218,20 @@
 ;; the region; otherwise toggle a line comment on the current line (a blank
 ;; line gets a fresh comment leader).
 (define (comment-dwim)
-  (if (and (region-active?) (< (region-beginning) (region-end)))
-      (begin
-        (comment-lines (region-beginning) (region-end))
-        (deactivate-mark))
-      (let* ((b (line-bounds))
-             (s (car b))
-             (e (cadr b))
-             (line (buffer-substring s e)))
-        (if (equal? (string-trim line) "")
-            (let ((cs (comment-string)))
-              (replace-region s e (string-append line cs (comment-closer cs))))
-            (comment-lines s e)))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (if (and (region-active?) (< (region-beginning) (region-end)))
+          (begin
+            (comment-lines (region-beginning) (region-end))
+            (deactivate-mark))
+          (let* ((b (line-bounds))
+                 (s (car b))
+                 (e (cadr b))
+                 (line (buffer-substring s e)))
+            (if (equal? (string-trim line) "")
+                (let ((cs (comment-string)))
+                  (replace-region s e (string-append line cs (comment-closer cs))))
+                (comment-lines s e))))))
 
 ;; --- keymap + M-x registration ----------------------------------------------
 (define-key "fundamental" "alt-;" 'comment-dwim)

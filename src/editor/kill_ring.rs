@@ -66,11 +66,12 @@ impl Editor {
 
     pub(super) fn kill_line(&mut self, cx: &mut Context<Self>) {
         let p = self.point();
-        let line = self.active.buffer.line_range_at(p);
-        let range = if p < line.end {
-            p..line.end
-        } else if p < self.active.buffer.len() {
-            p..self.active.buffer.next_grapheme(p) // the line break
+        let accessible = self.accessible();
+        let line_end = self.active.buffer.line_range_at(p).end.min(accessible.end);
+        let range = if p < line_end {
+            p..line_end
+        } else if p < accessible.end {
+            p..self.active.buffer.next_grapheme(p).min(accessible.end) // the line break
         } else {
             return;
         };
@@ -79,12 +80,26 @@ impl Editor {
 
     pub(super) fn kill_word(&mut self, cx: &mut Context<Self>) {
         let p = self.point();
-        self.kill_range(p..self.active.buffer.forward_word(p), cx);
+        let end = self
+            .active
+            .buffer
+            .forward_word(p)
+            .min(self.accessible().end);
+        if end > p {
+            self.kill_range(p..end, cx);
+        }
     }
 
     pub(super) fn backward_kill_word(&mut self, cx: &mut Context<Self>) {
         let p = self.point();
-        self.kill_range(self.active.buffer.backward_word(p)..p, cx);
+        let start = self
+            .active
+            .buffer
+            .backward_word(p)
+            .max(self.accessible().start);
+        if p > start {
+            self.kill_range(start..p, cx);
+        }
     }
 
     pub(super) fn kill_region(&mut self, cx: &mut Context<Self>) {
@@ -152,6 +167,9 @@ impl Editor {
         if self.terminal_copy(cx) {
             return;
         }
+        if self.refuse_read_only(cx) {
+            return;
+        }
         match self.region() {
             Some(range) => {
                 let text = self.active.buffer.slice_to_string(range.clone());
@@ -171,6 +189,9 @@ impl Editor {
             return;
         }
         if self.terminal_paste(cx) {
+            return;
+        }
+        if self.refuse_read_only(cx) {
             return;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
@@ -207,6 +228,9 @@ impl Editor {
     }
 
     pub(super) fn yank(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_read_only(cx) {
+            return;
+        }
         // C-y reflects the system clipboard too (Emacs `select-enable-clipboard`),
         // so a copy from another app yanks here without needing cmd-v.
         self.sync_clipboard_into_kill_ring(cx);
@@ -223,6 +247,9 @@ impl Editor {
     }
 
     pub(super) fn yank_pop(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_read_only(cx) {
+            return;
+        }
         if !self.last_was_yank {
             self.echo("Previous command was not a yank", cx);
             return;
@@ -244,23 +271,30 @@ impl Editor {
     }
 
     pub(super) fn transpose_chars(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_read_only(cx) {
+            return;
+        }
         let p = self.point();
-        // Need a character on each side; at buffer end, transpose the two before.
-        let (left, mid, right) = if p < self.active.buffer.len() && p > 0 {
+        let accessible = self.accessible();
+        // Need a character on each side; at buffer/narrow end, transpose the two before.
+        let (left, mid, right) = if p < accessible.end && p > accessible.start {
             (
                 self.active.buffer.prev_grapheme(p),
                 p,
                 self.active.buffer.next_grapheme(p),
             )
-        } else if p == self.active.buffer.len() && p > 0 {
+        } else if p == accessible.end && p > accessible.start {
             let mid = self.active.buffer.prev_grapheme(p);
-            if mid == 0 {
+            if mid <= accessible.start {
                 return;
             }
             (self.active.buffer.prev_grapheme(mid), mid, p)
         } else {
             return;
         };
+        if left < accessible.start || right > accessible.end {
+            return;
+        }
         let a = self.active.buffer.slice_to_string(left..mid);
         let b = self.active.buffer.slice_to_string(mid..right);
         let swapped = format!("{b}{a}");

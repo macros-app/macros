@@ -847,6 +847,9 @@ impl Editor {
     /// non-blank line's indentation (`autoindent`). The cursor lands on the
     /// first line's first non-blank.
     pub(super) fn reindent_lines(&mut self, first: usize, last: usize, cx: &mut Context<Self>) {
+        if self.refuse_read_only(cx) {
+            return;
+        }
         let step = self.structural_indent_width(cx).max(1);
         let last = last.min(self.active.buffer.line_count().saturating_sub(1));
         self.begin_undo_group();
@@ -969,11 +972,8 @@ impl Editor {
     /// Unlike [`Self::indent_region`] (Emacs `indent-for-tab-command`'s
     /// helper, which re-establishes the region) this drops the selection when
     /// there wasn't one, so `>>` in Normal state doesn't leave a highlight.
-    pub(super) fn shift_lines(&mut self, dir: isize, cx: &mut Context<Self>) {
-        if self.refuse_read_only(cx) {
-            return;
-        }
-        let step = self.structural_indent_width(cx).max(1);
+    /// First and last 0-based lines inside the accessible (narrowed) region.
+    fn accessible_line_bounds(&self) -> (usize, usize) {
         let accessible = self.accessible();
         let min_line = self.active.buffer.line_index_at_byte(accessible.start);
         let max_line = if accessible.end == self.active.buffer.len() {
@@ -986,6 +986,15 @@ impl Editor {
         } else {
             self.active.buffer.line_index_at_byte(accessible.end)
         };
+        (min_line, max_line.max(min_line))
+    }
+
+    pub(super) fn shift_lines(&mut self, dir: isize, cx: &mut Context<Self>) {
+        if self.refuse_read_only(cx) {
+            return;
+        }
+        let step = self.structural_indent_width(cx).max(1);
+        let (min_line, max_line) = self.accessible_line_bounds();
         let tab = cx.global::<crate::settings::Settings>().tab_width();
         let use_tabs = self.use_tabs(cx);
 
@@ -1103,6 +1112,9 @@ impl Editor {
     /// this sets each line to its computed depth. Refused for buffers with no
     /// structural indenter, where it could only flatten the text.
     pub(super) fn reindent_region(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_read_only(cx) {
+            return;
+        }
         let structural = self
             .active_language()
             .as_deref()
@@ -1117,14 +1129,27 @@ impl Editor {
             cx.notify();
             return;
         }
+        let (min_line, max_line) = self.accessible_line_bounds();
         let (first, last) = match self.region() {
-            Some(r) => (
-                self.active.buffer.line_index_at_byte(r.start),
-                self.active
+            Some(r) => {
+                let first = self
+                    .active
                     .buffer
-                    .line_index_at_byte(r.end.saturating_sub(1).max(r.start)),
-            ),
-            None => (0, self.active.buffer.line_count().saturating_sub(1)),
+                    .line_index_at_byte(r.start)
+                    .clamp(min_line, max_line);
+                let last_byte = if r.end > r.start {
+                    self.active.buffer.prev_grapheme(r.end).max(r.start)
+                } else {
+                    r.start
+                };
+                let last = self
+                    .active
+                    .buffer
+                    .line_index_at_byte(last_byte)
+                    .clamp(first, max_line);
+                (first, last)
+            }
+            None => (min_line, max_line),
         };
         // Keep point on its line, the same distance past the first non-blank.
         let p = self.point();

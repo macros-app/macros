@@ -582,3 +582,96 @@ fn evil_black_hole_delete_preserves_named_register_linewise_and_visual_block_gua
         assert_eq!(text(&ed, vcx), snapshot, "{seq} must not edit read-only");
     }
 }
+
+#[gpui::test]
+fn emacs_kill_transpose_yank_quoted_insert_and_reindent_respect_read_only_and_narrowing(
+    cx: &mut TestAppContext,
+) {
+    // 1. Read-only guards: C-t, C-y, M-y, cmd-x, C-q, C-M-\ refuse without moving point or arming prompts.
+    let (ed, vcx) = setup(cx, "hello world\n");
+    ed.update(vcx, |e, cx| {
+        e.kill_ring.push("PASTED".into());
+        e.active.read_only = true;
+        e.active.selected_range = 1..5;
+        e.active.mark_active = true;
+        e.yank(cx);
+    });
+    assert_eq!(text(&ed, vcx), "hello world\n");
+    ed.read_with(vcx, |e, _| {
+        assert_eq!(e.active.selected_range, 1..5);
+        assert!(e.status.starts_with("Buffer is read-only"));
+    });
+
+    ed.update(vcx, |e, cx| {
+        e.status = SharedString::default();
+        e.collapse_to(1);
+        e.transpose_chars(cx);
+    });
+    assert_eq!(text(&ed, vcx), "hello world\n");
+    ed.read_with(vcx, |e, _| {
+        assert_eq!(e.point(), 1, "C-t on read-only must not move point");
+        assert!(e.status.starts_with("Buffer is read-only"));
+    });
+
+    ed.update(vcx, |e, cx| {
+        e.status = SharedString::default();
+        e.emacs_input_command(super::emacs_input::EmacsInputCmd::QuotedInsert, cx);
+    });
+    ed.read_with(vcx, |e, _| {
+        assert!(
+            e.status.starts_with("Buffer is read-only"),
+            "C-q on read-only must refuse immediately instead of arming C-q-"
+        );
+    });
+
+    // 2. Narrowed C-t must not transpose across narrowing boundaries.
+    let (ed, vcx) = setup(cx, "abcdef\n");
+    ed.update(vcx, |e, cx| {
+        e.narrow_to(2, 5, cx); // "cde"
+        e.collapse_to(2);
+        e.transpose_chars(cx);
+        e.widen(cx);
+    });
+    assert_eq!(text(&ed, vcx), "abcdef\n");
+
+    // 3. Narrowed C-k, M-d, and M-backspace clamp to accessible bounds.
+    let (ed, vcx) = setup(cx, "hello world\n");
+    ed.update(vcx, |e, cx| {
+        e.narrow_to(0, 5, cx); // "hello"
+        e.collapse_to(0);
+        e.kill_line(cx);
+        e.widen(cx);
+    });
+    assert_eq!(text(&ed, vcx), " world\n");
+
+    let (ed, vcx) = setup(cx, "hello world\n");
+    ed.update(vcx, |e, cx| {
+        e.narrow_to(0, 3, cx); // "hel"
+        e.collapse_to(0);
+        e.kill_word(cx);
+        e.widen(cx);
+    });
+    assert_eq!(text(&ed, vcx), "lo world\n");
+
+    let (ed, vcx) = setup(cx, "hello world\n");
+    ed.update(vcx, |e, cx| {
+        e.narrow_to(2, 5, cx); // "llo"
+        e.collapse_to(5);
+        e.backward_kill_word(cx);
+        e.widen(cx);
+    });
+    assert_eq!(text(&ed, vcx), "he world\n");
+
+    // 4. Narrowed C-M-\ (reindent-region) only reindents inside the narrowed region.
+    let (ed, vcx) = setup(cx, "(define a\n1)\n(define b\n2)\n");
+    ed.update(vcx, |e, cx| {
+        e.active.modes = crate::mode::ModeStack::with_major(
+            crate::mode::Mode::new("scheme").with_language("scheme"),
+        );
+        e.narrow_to(13, 26, cx); // "(define b\n2)\n"
+        e.collapse_to(13);
+        e.reindent_region(cx);
+        e.widen(cx);
+    });
+    assert_eq!(text(&ed, vcx), "(define a\n1)\n(define b\n  2)\n");
+}
