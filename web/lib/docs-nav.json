@@ -51,7 +51,8 @@
       { "slug": "skim", "label": "Web browser (skim)", "blurb": "A text web browser: real CSS layout, tables, forms, inline images, no JavaScript" },
       { "slug": "feeds", "label": "Feed reader (feeds)", "blurb": "An elfeed-style RSS/Atom reader: filters, tags, read/unread state, background fetch" },
       { "slug": "org-mode", "label": "Org mode", "blurb": "Headings, TODOs, agenda, tables, babel" },
-      { "slug": "helm", "label": "Helm", "blurb": "The selection / narrowing framework" }
+      { "slug": "helm", "label": "Helm", "blurb": "The selection / narrowing framework" },
+      { "slug": "transient", "label": "Transient menus", "blurb": "Magit-style popup command menus, sticky hydras, and toggleable switches" }
     ]
   },
   {

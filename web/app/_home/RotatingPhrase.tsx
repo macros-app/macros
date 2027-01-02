@@ -6,7 +6,6 @@ import s from "./home.module.css";
 const PHRASES = [
   "Built-in modern buffers.",
   "An ideal workbench for AI.",
-  "Emacs, Evil, and Helix built in.",
   "Live-patchable plugin system.",
   "Built-in buffer multiplexing.",
   "High-performance R7RS Scheme.",

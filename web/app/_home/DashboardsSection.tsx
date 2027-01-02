@@ -42,8 +42,8 @@ const DASH_ITEMS: DashItem[] = [
     lightSrc: "/screenshots/home-dashboard-transient-light.png",
     darkSrc: "/screenshots/home-dashboard-transient-dark.png",
     alt: "Macros telemetry dashboard with a Transient command menu open at the bottom showing View, Window, and Actions keybindings.",
-    docHref: "/docs/scripting",
-    docLabel: "Transient & scripting docs",
+    docHref: "/docs/transient",
+    docLabel: "Transient docs",
   },
   {
     key: "helm",
@@ -117,6 +117,9 @@ export function DashboardsSection() {
             <div className={s.docLinks}>
               <Link href="/docs/plotting" className={s.docPill}>
                 Plot library
+              </Link>
+              <Link href="/docs/transient" className={s.docPill}>
+                Transient menus
               </Link>
               <Link href="/docs/helm" className={s.docPill}>
                 Helm
