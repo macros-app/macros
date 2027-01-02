@@ -1277,3 +1277,131 @@ fn prose_font_size_heading_inline_evil_visual_log_guard_and_chapter_fixes(cx: &m
         assert!(matches!(e.evil, EvilState::Normal));
     });
 }
+
+/// Regression: in Writer/prose mode, `ProseElement` does not paint the code
+/// completion popup. Auto-completion (dabbrev CAPF) used to silently populate
+/// `completion_popup` when typing a matching word at EOL, causing the first
+/// Enter press to accept the invisible popup instead of inserting a newline.
+#[gpui::test]
+fn prose_mode_enter_not_hijacked_by_invisible_completion_popup(cx: &mut TestAppContext) {
+    use super::input::KEY_ENTER;
+
+    let (ed, _f) = setup(cx, "draft.md", "writer harbor\n", "emacs");
+    ed.read_with(cx, |_, cx| {
+        let s = cx.global::<crate::settings::Settings>();
+        assert!(
+            s.completion_auto(),
+            "completion-auto is enabled by default in init.scm"
+        );
+    });
+
+    // Enter Writer/prose mode and move to end of buffer.
+    keys(&ed, cx, "ctrl-c ctrl-t");
+    ed.update(cx, |e, cx| {
+        let end = e.active.buffer.len();
+        e.goto(end, cx);
+    });
+    settle(&ed, cx);
+
+    // 1. Typing a prefix that matches an earlier word ("writer") must NOT open
+    //    an invisible completion popup, and a single Enter must immediately
+    //    insert a newline.
+    for ch in ["w", "r", "i", "t", "e"] {
+        ed.update(cx, |e, cx| e.type_text(None, ch, cx));
+        settle(&ed, cx);
+    }
+    ed.read_with(cx, |e, _| {
+        assert!(
+            e.completion_popup.is_none(),
+            "prose mode must not auto-open an invisible completion popup"
+        );
+        assert!(!e.completion_auto_pending);
+    });
+    ed.update(cx, |e, cx| {
+        assert!(
+            !e.route_action_key(&KEY_ENTER, cx),
+            "Enter must not be swallowed in prose mode"
+        );
+        e.apply_command(EditorCommand::Newline, cx);
+    });
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "writer harbor\nwrite\n"
+    );
+
+    // 2. Typing an exact repeated word ("harbor") at EOL also lets Enter go to
+    //    the next line on the first press.
+    for ch in ["h", "a", "r", "b", "o", "r"] {
+        ed.update(cx, |e, cx| e.type_text(None, ch, cx));
+        settle(&ed, cx);
+    }
+    ed.update(cx, |e, cx| {
+        assert!(e.completion_popup.is_none());
+        assert!(!e.route_action_key(&KEY_ENTER, cx));
+        e.apply_command(EditorCommand::Newline, cx);
+    });
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "writer harbor\nwrite\nharbor\n"
+    );
+
+    // 3. Even if a stale completion_popup is somehow present in prose mode,
+    //    popup_special_key must not hijack Enter.
+    ed.update(cx, |e, cx| {
+        let items = crate::lsp::parse_completion(&serde_json::json!([{"label": "writer"}]));
+        e.completion_popup = Some(CompletionPopup {
+            items,
+            anchor: e.point(),
+            selected: 0,
+        });
+        assert!(
+            !e.route_action_key(&KEY_ENTER, cx),
+            "stale popup must not steal Enter in prose mode"
+        );
+        e.completion_popup = None;
+    });
+
+    // 4. Explicit completion (`M-i` / completion_at_point) in prose mode routes
+    //    to the visible minibuffer instead of installing an invisible popup.
+    for ch in ["w", "r", "i"] {
+        ed.update(cx, |e, cx| e.type_text(None, ch, cx));
+    }
+    ed.update(cx, |e, cx| e.completion_at_point(cx));
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert!(
+            e.completion_popup.is_none(),
+            "explicit completion in prose mode must not install an invisible popup"
+        );
+        assert!(
+            matches!(
+                e.minibuffer.as_ref().map(|m| &m.purpose),
+                Some(MinibufferPurpose::CompleteAtPoint)
+            ),
+            "explicit completion in prose mode should open the visible minibuffer"
+        );
+    });
+    keys(&ed, cx, "ctrl-g");
+
+    // 5. Entering prose mode while a completion popup is open in raw Markdown
+    //    clears the popup and invalidates any pending auto-completion request.
+    keys(&ed, cx, "ctrl-c ctrl-t"); // back to raw Markdown
+    ed.update(cx, |e, _| {
+        assert!(!e.is_prose());
+        let items = crate::lsp::parse_completion(&serde_json::json!([{"label": "writer"}]));
+        e.completion_popup = Some(CompletionPopup {
+            items,
+            anchor: e.point(),
+            selected: 0,
+        });
+        e.completion_auto_pending = true;
+        e.stamp_completion_request();
+    });
+    keys(&ed, cx, "ctrl-c ctrl-t"); // re-enter prose mode
+    ed.read_with(cx, |e, _| {
+        assert!(e.is_prose());
+        assert!(e.completion_popup.is_none());
+        assert!(!e.completion_auto_pending);
+        assert!(e.completion_stamp.is_none());
+    });
+}

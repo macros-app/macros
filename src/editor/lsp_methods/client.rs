@@ -470,7 +470,12 @@ impl Editor {
         // evil Normal, or a prompt opened (`:`, M-x) — is dropped: the popup
         // is consulted before the minibuffer and the modal keymap for
         // Enter/Tab/arrows, so it would steal e.g. the RET of `:w`.
-        if self.evil_intercepts() || self.minibuffer.is_some() || self.helm.is_some() {
+        // Auto-completion replies in Writer/prose mode are likewise dropped.
+        if self.evil_intercepts()
+            || self.minibuffer.is_some()
+            || self.helm.is_some()
+            || (was_auto && self.is_prose())
+        {
             return;
         }
         if items.is_empty() {
@@ -480,9 +485,11 @@ impl Editor {
             return;
         }
         // Presentation is Scheme-configurable: an in-buffer popup (default) or
-        // the minibuffer.
+        // the minibuffer. `ProseElement` does not paint an in-buffer completion
+        // popup, so explicit `M-i` in prose mode uses the visible minibuffer
+        // instead of installing an invisible popup that would hijack Enter.
         let style = cx.global::<crate::settings::Settings>().completion_style();
-        if style == crate::settings::CompletionStyle::Minibuffer {
+        if style == crate::settings::CompletionStyle::Minibuffer || self.is_prose() {
             let prefix = self.active.buffer.slice_to_string(word_range.clone());
             self.completing_candidates = items.iter().map(|i| i.label.clone()).collect();
             self.completion_range = Some(word_range);
