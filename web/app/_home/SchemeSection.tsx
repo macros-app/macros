@@ -6,7 +6,7 @@ import s from "./home.module.css";
 
 const SCHEME_FEATURES = [
   {
-    title: "3-tier native JIT & bytecode VM",
+    title: "JIT and bytecode VM",
     meta: "ARM64 · x86-64",
     body: "A zero-dependency Rust runtime with a register bytecode VM, baseline and optimizing native JIT compilers, and a NaN-boxed tracing GC so dashboards and plots stay fast.",
   },
@@ -62,27 +62,9 @@ export function SchemeSection() {
               ))}
             </div>
 
-            <div className={s.metricStrip}>
-              <div>
-                <div className={s.metricVal}>3-tier JIT</div>
-                <div className={s.metricLbl}>ARM64 &amp; x86-64 native codegen</div>
-              </div>
-              <div>
-                <div className={s.metricVal}>R7RS</div>
-                <div className={s.metricLbl}>Hygienic macros &amp; exact math</div>
-              </div>
-              <div>
-                <div className={s.metricVal}>Live eval</div>
-                <div className={s.metricLbl}>Built-in Scheme LSP &amp; hot reload</div>
-              </div>
-            </div>
-
             <div className={s.docLinks}>
               <Link href="/docs/scripting" className={s.docPill}>
                 Scheme scripting guide →
-              </Link>
-              <Link href="/docs/example-config" className={s.docPill}>
-                Example init.scm
               </Link>
             </div>
           </div>
