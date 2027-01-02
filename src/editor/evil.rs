@@ -508,20 +508,24 @@ impl Editor {
     /// under it — and select what was pasted. Text ending in a newline pastes
     /// line-wise: on the line below (above) the selection.
     pub(super) fn helix_paste(&mut self, after: bool, cx: &mut Context<Self>) {
+        if self.refuse_read_only(cx) {
+            return;
+        }
         self.sync_clipboard_into_kill_ring(cx);
         let Some(text) = self.kill_ring.last().cloned() else {
             self.echo("Kill ring is empty", cx);
             return;
         };
         let linewise = text.ends_with('\n');
+        let accessible = self.accessible();
         let buf = &self.active.buffer;
         let mut inserts: Vec<usize> = self
             .all_selections()
             .into_iter()
             .map(|(a, h)| {
                 let (lo, hi) = if a == h {
-                    let eol = buf.line_range_at(h).end;
-                    (h, buf.next_grapheme(h).min(eol.max(h)))
+                    let eol = buf.line_range_at(h).end.min(accessible.end);
+                    (h, buf.next_grapheme(h).min(eol.max(h)).min(accessible.end))
                 } else {
                     (a.min(h), a.max(h))
                 };
@@ -529,17 +533,21 @@ impl Editor {
                     if after {
                         // Start of the line after the selection's last line
                         // (`hi` is exclusive, so a whole-line `x` selection
-                        // already ends on that line start).
-                        let last = if hi > lo && hi > 0 { hi - 1 } else { hi };
+                        // already ends on that line start). Use `prev_grapheme`
+                        // rather than `hi - 1` so a multibyte char never lands
+                        // mid-codepoint.
+                        let last = if hi > lo { buf.prev_grapheme(hi) } else { hi };
                         let lr = buf.line_range_at(last);
-                        if lr.end < buf.len() {
-                            // Past the whole line break (`\r\n` is one grapheme).
-                            buf.next_grapheme(lr.end)
+                        let line_end = lr.end.min(accessible.end);
+                        if line_end < accessible.end {
+                            // Past the whole line break (`\r\n` is one grapheme),
+                            // clamped to the accessible (narrowed) region.
+                            buf.next_grapheme(line_end).min(accessible.end)
                         } else {
-                            lr.end
+                            accessible.end
                         }
                     } else {
-                        buf.line_range_at(lo).start
+                        buf.line_range_at(lo).start.max(accessible.start)
                     }
                 } else if after {
                     hi
@@ -550,34 +558,46 @@ impl Editor {
             .collect();
         inserts.sort_unstable();
         inserts.dedup();
-        let len = self.active.buffer.len();
-        let ends_in_newline = len > 0 && self.active.buffer.slice_to_string(len - 1..len) == "\n";
-        // Pasting line-wise after the last line of a file with no trailing
-        // newline: add the break before the text instead.
-        let piece = |at: usize| -> String {
-            if linewise && after && at == len && len > 0 && !ends_in_newline {
-                format!("\n{}", text.strip_suffix('\n').unwrap_or(&text))
+        let end = accessible.end;
+        let ends_in_newline = end > accessible.start
+            && self
+                .active
+                .buffer
+                .slice_to_string(self.active.buffer.prev_grapheme(end)..end)
+                .ends_with('\n');
+        // Pasting line-wise after the last line of a buffer (or narrowed
+        // region) with no trailing newline: add the break before the text
+        // instead. Track `prepended_nl` explicitly so pasting a real blank line
+        // (`"\n"`) still selects it instead of collapsing to empty.
+        let piece = |at: usize| -> (String, bool) {
+            if linewise && after && at == end && end > accessible.start && !ends_in_newline {
+                (
+                    format!("\n{}", text.strip_suffix('\n').unwrap_or(&text)),
+                    true,
+                )
             } else {
-                text.clone()
+                (text.clone(), false)
             }
         };
-        let pieces: Vec<(usize, String)> = inserts.iter().map(|&at| (at, piece(at))).collect();
+        let pieces: Vec<(usize, String, bool)> = inserts
+            .iter()
+            .map(|&at| {
+                let (t, prepended_nl) = piece(at);
+                (at, t, prepended_nl)
+            })
+            .collect();
         self.begin_undo_group();
-        for (at, t) in pieces.iter().rev() {
+        for (at, t, _) in pieces.iter().rev() {
             self.edit(*at..*at, t);
         }
         self.end_undo_group();
         // Select each pasted piece, shifting by the text inserted before it.
         let mut shift = 0;
         let mut sels = Vec::new();
-        for (at, t) in &pieces {
+        for (at, t, prepended_nl) in &pieces {
             let s = at + shift;
             let e = s + t.len();
-            let s = if t.starts_with('\n') && linewise {
-                s + 1
-            } else {
-                s
-            };
+            let s = if *prepended_nl { s + 1 } else { s };
             sels.push((s, e));
             shift += t.len();
         }

@@ -756,7 +756,7 @@
 (define-key "helix-normal:welcome-mode" "h" 'backward-char)
 (define-key "helix-normal:welcome-mode" "l" 'forward-char)
 (define-key "helix-normal:welcome-mode" "w" 'forward-word-start)
-(define-key "helix-normal:welcome-mode" "b" 'backward-word)
+(define-key "helix-normal:welcome-mode" "b" 'backward-word-start)
 (define-key "helix-normal:welcome-mode" "0" 'move-beginning-of-line)
 (define-key "helix-normal:welcome-mode" "$" 'move-end-of-line)
 

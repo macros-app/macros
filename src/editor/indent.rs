@@ -970,23 +970,116 @@ impl Editor {
     /// helper, which re-establishes the region) this drops the selection when
     /// there wasn't one, so `>>` in Normal state doesn't leave a highlight.
     pub(super) fn shift_lines(&mut self, dir: isize, cx: &mut Context<Self>) {
+        if self.refuse_read_only(cx) {
+            return;
+        }
         let step = self.structural_indent_width(cx).max(1);
+        let accessible = self.accessible();
+        let min_line = self.active.buffer.line_index_at_byte(accessible.start);
+        let max_line = if accessible.end == self.active.buffer.len() {
+            self.active.buffer.line_count().saturating_sub(1)
+        } else if accessible.end > accessible.start
+            && self.active.buffer.line_range_at(accessible.end).start == accessible.end
+        {
+            let last_acc = self.active.buffer.prev_grapheme(accessible.end);
+            self.active.buffer.line_index_at_byte(last_acc)
+        } else {
+            self.active.buffer.line_index_at_byte(accessible.end)
+        };
+        let tab = cx.global::<crate::settings::Settings>().tab_width();
+        let use_tabs = self.use_tabs(cx);
+
+        // Multi-cursor (Helix `C >` / `C <` and multiple-cursors mode): shift
+        // every line touched by any selection once (bottom-up, one undo group)
+        // and re-place each selection on its shifted line(s).
+        if !self.extra_cursors.is_empty() {
+            let spans: Vec<(usize, usize, bool)> = self
+                .all_selections()
+                .into_iter()
+                .map(|(a, h)| {
+                    if a == h {
+                        let line = self
+                            .active
+                            .buffer
+                            .line_index_at_byte(a)
+                            .clamp(min_line, max_line);
+                        (line, line, false)
+                    } else {
+                        let lo = a.min(h);
+                        let hi = a.max(h);
+                        let first = self
+                            .active
+                            .buffer
+                            .line_index_at_byte(lo)
+                            .clamp(min_line, max_line);
+                        let last_byte = self.active.buffer.prev_grapheme(hi).max(lo);
+                        let last = self
+                            .active
+                            .buffer
+                            .line_index_at_byte(last_byte)
+                            .clamp(first, max_line);
+                        (first, last, true)
+                    }
+                })
+                .collect();
+            let mut lines: Vec<usize> = spans
+                .iter()
+                .flat_map(|&(first, last, _)| first..=last)
+                .collect();
+            lines.sort_unstable();
+            lines.dedup();
+            self.begin_undo_group();
+            for line in lines.into_iter().rev() {
+                self.shift_line_range(line, line, dir, step, tab, use_tabs);
+            }
+            self.end_undo_group();
+            let new_sels: Vec<(usize, usize)> = spans
+                .into_iter()
+                .map(|(first, last, had_region)| {
+                    if had_region {
+                        (
+                            self.active.buffer.line_range(first).start,
+                            self.active.buffer.line_range(last).end,
+                        )
+                    } else {
+                        let pos = self.first_non_blank(self.active.buffer.line_range(first).start);
+                        (pos, pos)
+                    }
+                })
+                .collect();
+            self.set_selections(new_sels, cx);
+            return;
+        }
+
         let had_region = self.region().is_some();
         let region = self
             .region()
             .unwrap_or_else(|| self.active.buffer.line_range_at(self.point()));
-        let first = self.active.buffer.line_index_at_byte(region.start);
+        let first = self
+            .active
+            .buffer
+            .line_index_at_byte(region.start)
+            .clamp(min_line, max_line);
         // `region.end` is exclusive: a selection stopping at a line's start must
         // not shift that line.
-        let last_byte = region.end.saturating_sub(1).max(region.start);
-        let mut last = self.active.buffer.line_index_at_byte(last_byte);
-        // `3>>`: a count (count-aware dispatch) shifts that many lines.
+        let last_byte = if region.end > region.start {
+            self.active
+                .buffer
+                .prev_grapheme(region.end)
+                .max(region.start)
+        } else {
+            region.start
+        };
+        let mut last = self
+            .active
+            .buffer
+            .line_index_at_byte(last_byte)
+            .clamp(first, max_line);
+        // `3>>`: a count (count-aware dispatch) shifts that many lines, clamped
+        // to the accessible (narrowed) region.
         if !had_region && self.prefix_count > 1 {
-            last = (first + self.prefix_count - 1)
-                .min(self.active.buffer.line_count().saturating_sub(1));
+            last = (first + self.prefix_count - 1).min(max_line);
         }
-        let tab = cx.global::<crate::settings::Settings>().tab_width();
-        let use_tabs = self.use_tabs(cx);
         self.begin_undo_group();
         self.shift_line_range(first, last, dir, step, tab, use_tabs);
         self.end_undo_group();

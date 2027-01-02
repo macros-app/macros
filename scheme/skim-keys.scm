@@ -128,6 +128,9 @@
      (define-key km "g g" 'evil-goto-first-line)
      (define-key km "shift-g" 'evil-goto-last-line)))
  (list "evil-normal:" "helix-normal:"))
+;; Helix goes to the bottom with `g e` (matching magit-status / dired-sidebar).
+(define-key "helix-normal:skim-mode" "g e" 'evil-goto-last-line)
+(define-key "helix-normal:skim-source-mode" "g e" 'evil-goto-last-line)
 
 (set-option "line-numbers:skim-mode" "false")
 

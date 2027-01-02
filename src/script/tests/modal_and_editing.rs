@@ -3098,4 +3098,51 @@ mod search_replace_tests {
             );
         }
     }
+
+    /// Helix mode overlays must not shadow core Helix motions (`g l` in
+    /// prose-mode), must expose both `x`/`X` in grid-mode, use class-aware
+    /// `backward-word-start` in welcome-mode, and bind `g e` in Helix overlays
+    /// that already use `g g`.
+    #[test]
+    fn helix_mode_overlay_bindings() {
+        let (e, _rx) = ScriptEngine::new();
+        let mut load_cmds = Vec::new();
+        for src in crate::runtime::startup_scripts() {
+            load_cmds.extend(e.eval(src).unwrap().commands);
+        }
+        assert!(
+            !load_cmds.iter().any(|c| matches!(
+                c,
+                EditorCommand::DefineKey(m, k, _) if m == "helix-normal:prose-mode" && k == "g l"
+            )),
+            "helix-normal:prose-mode must not shadow Helix's core `g l` goto-line-end"
+        );
+        for (km, key, target) in [
+            ("evil-normal:prose-mode", "g l", "prose-cycle-lens"),
+            ("helix-normal:prose-mode", "g shift-l", "prose-cycle-lens"),
+            ("helix-normal:grid-mode", "x", "grid-select-rows"),
+            ("helix-normal:grid-mode", "shift-x", "grid-select-rows"),
+            ("helix-normal:welcome-mode", "b", "backward-word-start"),
+            (
+                "helix-normal:feeds-search-mode",
+                "g e",
+                "evil-goto-last-line",
+            ),
+            ("helix-normal:feeds-show-mode", "g e", "evil-goto-last-line"),
+            ("helix-normal:skim-mode", "g e", "evil-goto-last-line"),
+            (
+                "helix-normal:skim-source-mode",
+                "g e",
+                "evil-goto-last-line",
+            ),
+        ] {
+            assert!(
+                load_cmds.iter().any(|c| matches!(
+                    c,
+                    EditorCommand::DefineKey(m, k, t) if m == km && k == key && t == target
+                )),
+                "expected {key}->{target} in {km}"
+            );
+        }
+    }
 }

@@ -1803,3 +1803,112 @@ fn modal_state_shows_abbreviated_tag_in_mode_line_without_echo(cx: &mut TestAppC
         Some(("<N>  ".into(), Some("evil-normal".into())))
     );
 }
+
+#[gpui::test]
+fn helix_paste_read_only_blank_line_narrowed_and_utf8(cx: &mut TestAppContext) {
+    // 1. Read-only guard: `p` and `P` refuse without modifying text or selections.
+    let ed = headless_editor(cx, KeyStyle::Helix, "hello world\n");
+    ed.update(cx, |e, cx| {
+        e.kill_ring.push("PASTED".into());
+        e.active.read_only = true;
+        e.set_selections(vec![(0, 0)], cx);
+    });
+    ed.update(cx, |e, cx| e.helix_paste(true, cx));
+    assert_eq!(text(&ed, cx), "hello world\n");
+    assert_eq!(ed.read_with(cx, |e, _| e.all_selections()), vec![(0, 0)]);
+    assert!(
+        ed.read_with(cx, |e, _| e.status.starts_with("Buffer is read-only")),
+        "expected read-only refusal"
+    );
+    ed.update(cx, |e, cx| {
+        e.status = SharedString::default();
+        e.helix_paste(false, cx);
+    });
+    assert_eq!(text(&ed, cx), "hello world\n");
+    assert_eq!(ed.read_with(cx, |e, _| e.all_selections()), vec![(0, 0)]);
+    assert!(
+        ed.read_with(cx, |e, _| e.status.starts_with("Buffer is read-only")),
+        "expected read-only refusal"
+    );
+
+    // 2. Pasting a real blank line (`"\n"`) selects the pasted newline rather than collapsing empty.
+    let ed = headless_editor(cx, KeyStyle::Helix, "\nhello\n");
+    ed.update(cx, |e, cx| {
+        e.kill_ring.push("\n".into());
+        e.set_selections(vec![(1, 1)], cx);
+        e.helix_paste(true, cx);
+    });
+    assert_eq!(text(&ed, cx), "\nhello\n\n");
+    assert_eq!(ed.read_with(cx, |e, _| e.all_selections()), vec![(7, 8)]);
+
+    // 3. Narrowed line-wise paste when narrowed region has no trailing newline.
+    let ed = headless_editor(cx, KeyStyle::Helix, "TOP\nmid1\nmid2\nBOT\n");
+    ed.update(cx, |e, cx| {
+        e.kill_ring.push("mid1\n".into());
+        e.narrow_to(4, 13, cx); // "mid1\nmid2"
+        e.set_selections(vec![(9, 9)], cx); // "mid2"
+        e.helix_paste(true, cx);
+        e.widen(cx);
+    });
+    assert_eq!(text(&ed, cx), "TOP\nmid1\nmid2\nmid1\nBOT\n");
+
+    // 4. UTF-8 multibyte EOF without trailing newline.
+    let ed = headless_editor(cx, KeyStyle::Helix, "αβγ\nδεζ");
+    ed.update(cx, |e, cx| {
+        e.kill_ring.push("αβγ\n".into());
+        let line2 = e.active.buffer.line_range(1).start;
+        e.set_selections(vec![(line2, line2)], cx);
+        e.helix_paste(true, cx);
+    });
+    assert_eq!(text(&ed, cx), "αβγ\nδεζ\nαβγ");
+}
+
+#[gpui::test]
+fn helix_shift_lines_multicursor_read_only_and_narrowed(cx: &mut TestAppContext) {
+    // 1. Multi-cursor `>` and `<` shift every cursor's line in one undo group.
+    let ed = headless_editor(cx, KeyStyle::Helix, "foo\nbar\nbaz\n");
+    ed.update(cx, |e, cx| {
+        e.set_selections(vec![(0, 0), (4, 4)], cx);
+        e.shift_lines(1, cx);
+    });
+    assert_eq!(text(&ed, cx), "    foo\n    bar\nbaz\n");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.all_selections()),
+        vec![(4, 4), (12, 12)]
+    );
+    ed.update(cx, |e, cx| e.shift_lines(-1, cx));
+    assert_eq!(text(&ed, cx), "foo\nbar\nbaz\n");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.all_selections()),
+        vec![(0, 0), (4, 4)]
+    );
+    // Undo of `<` restores both indented lines in a single undo step.
+    ed.update(cx, |e, cx| e.apply_command(EditorCommand::Undo, cx));
+    assert_eq!(text(&ed, cx), "    foo\n    bar\nbaz\n");
+
+    // 2. Read-only guard: `>` / `<` refuse without moving point or modifying text.
+    let ed = headless_editor(cx, KeyStyle::Helix, "  foo\n  bar\n");
+    ed.update(cx, |e, cx| {
+        e.active.read_only = true;
+        e.set_selections(vec![(0, 0)], cx);
+        e.shift_lines(1, cx);
+    });
+    assert_eq!(text(&ed, cx), "  foo\n  bar\n");
+    assert_eq!(ed.read_with(cx, |e, _| e.all_selections()), vec![(0, 0)]);
+    assert!(
+        ed.read_with(cx, |e, _| e.status.starts_with("Buffer is read-only")),
+        "expected read-only refusal"
+    );
+
+    // 3. Narrowed counted `3>` clamps to the narrowed region (doesn't touch BOT).
+    let ed = headless_editor(cx, KeyStyle::Helix, "TOP\nmid1\nmid2\nBOT\n");
+    ed.update(cx, |e, cx| {
+        e.narrow_to(4, 14, cx); // "mid1\nmid2\n"
+        e.set_selections(vec![(4, 4)], cx);
+        e.prefix_count = 5;
+        e.shift_lines(1, cx);
+        e.prefix_count = 1;
+        e.widen(cx);
+    });
+    assert_eq!(text(&ed, cx), "TOP\n    mid1\n    mid2\nBOT\n");
+}
