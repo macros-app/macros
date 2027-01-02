@@ -251,7 +251,7 @@ impl Editor {
         default: EditorCommand,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.completion_popup.is_none() {
+        if self.completion_popup.is_none() || self.is_prose() {
             return false;
         }
         match self
@@ -307,7 +307,11 @@ impl Editor {
     /// ready (corfu's auto behavior). One request per session: once the popup is
     /// open, further typing filters client-side via `popup_refilter`.
     pub(super) fn maybe_auto_complete(&mut self, typed: &str, cx: &mut Context<Self>) {
-        if self.completion_auto_pending {
+        // Writer/prose mode renders via `ProseElement` (which does not paint
+        // the code completion popup) and shouldn't auto-pop dabbrev suggestions
+        // on prose words — otherwise an invisible popup silently steals Enter,
+        // Tab, and Up/Down arrows.
+        if self.is_prose() || self.completion_auto_pending {
             return;
         }
         let settings = cx.global::<crate::settings::Settings>();

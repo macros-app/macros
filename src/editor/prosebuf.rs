@@ -1306,6 +1306,10 @@ impl Editor {
         let mut pdoc = ProseDoc::new(prev_major, prev_major_lang, view);
         let text = self.active.buffer.full_text();
         pdoc.sync(&text);
+        self.completion_popup = None;
+        self.completion_popup_hit = None;
+        self.completion_auto_pending = false;
+        self.completion_stamp = None;
         self.active.prose = Some(Box::new(pdoc));
         let minors = self.active.modes.minor_modes_cloned();
         let mut stack = crate::mode::ModeStack::with_major(crate::mode::Mode::new("prose-mode"));
