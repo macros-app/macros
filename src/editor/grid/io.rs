@@ -206,7 +206,11 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let mut doc = make_special_document(name, "grid-mode", "");
+        let read_only = path
+            .as_deref()
+            .is_some_and(|p| p.exists() && !crate::save::writable(p));
         doc.path = path;
+        doc.read_only = read_only;
         // Hooks see the buffer as it is (an imported table is unsaved).
         doc.modified = grid.modified();
         doc.grid = Some(Box::new(grid));
@@ -402,8 +406,10 @@ impl Editor {
                         );
                     }
                 }
+                let read_only = self.active.read_only;
                 let (name, path) = (self.active.name.clone(), self.active.path.clone());
                 self.install_grid_doc(name, path, grid, false, cx);
+                self.active.read_only = read_only;
                 self.grid_after(cx);
                 self.grid_fire_load();
             }
@@ -807,10 +813,12 @@ impl Editor {
             style: g.style.clone(),
             choices: g.choices.clone(),
         };
+        let read_only = self.active.read_only;
         let (name, path) = (self.active.name.clone(), self.active.path.clone());
         let mut doc = make_document(name, path, &text);
         doc.modes.push(crate::mode::Mode::new("grid-text-mode"));
         doc.modified = modified;
+        doc.read_only = read_only;
         doc.grid_stash = Some(Box::new(stash));
         self.install_active(doc);
         self.parse_full();

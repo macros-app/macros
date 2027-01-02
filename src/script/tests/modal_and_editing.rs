@@ -2881,4 +2881,99 @@ mod search_replace_tests {
             Some(r#""café alpha""#)
         );
     }
+
+    #[test]
+    fn evil_operators_respect_narrowing_and_guard_read_only_buffers() {
+        let (e, _rx) = ScriptEngine::new();
+        load_with_deps(&e, "evil");
+
+        // Narrowed to "mid1\nmid2\n" (bytes 4..14): dk on first narrowed line fails,
+        // while dgg / d1G / d5k from mid2 clamp to line 1 (byte 4), deleting 4..14.
+        let doc = "TOP\nmid1\nmid2\nBOT\n";
+        e.set_snapshot(EditorSnapshot {
+            text: Rope::from_str(doc),
+            point: 4,
+            narrow: Some((4, 14)),
+            ..Default::default()
+        });
+        assert_eq!(
+            e.eval(r#"(evil-motion "k")"#).unwrap().value.as_deref(),
+            Some("#f")
+        );
+        assert_eq!(
+            e.eval(r#"(evil-motion "-")"#).unwrap().value.as_deref(),
+            Some("#f")
+        );
+
+        e.set_snapshot(EditorSnapshot {
+            text: Rope::from_str(doc),
+            point: 9,
+            narrow: Some((4, 14)),
+            ..Default::default()
+        });
+        for expr in [
+            r#"(evil-operate "delete" 0 "" (lambda () (evil-motion "gg")))"#,
+            r#"(evil-operate "delete" 1 "" (lambda () (evil-motion "G")))"#,
+            r#"(evil-operate "delete" 5 "" (lambda () (evil-motion "k")))"#,
+        ] {
+            let cmds = e.eval(expr).unwrap().commands;
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, EditorCommand::KillRegionBetween { start: 4, end: 14 })),
+                "{expr} should clamp deletion to narrowed range 4..14: {cmds:?}"
+            );
+        }
+
+        // Read-only buffer: mutating Evil operators & open-line commands refuse
+        // cleanly without entering Insert state, while yank still works.
+        e.set_snapshot(EditorSnapshot {
+            text: Rope::from_str("alpha beta\ngamma delta\n"),
+            point: 2,
+            read_only: true,
+            ..Default::default()
+        });
+        for expr in [
+            r#"(evil-operate "change" 0 "" (lambda () (evil-motion "w")))"#,
+            r#"(evil-operate "delete" 0 "" (lambda () (evil-motion "w")))"#,
+            r#"(evil-operate "downcase" 0 "" (lambda () (evil-motion "w")))"#,
+            r#"(evil-operate "indent" 0 "" (lambda () (evil-motion "line")))"#,
+            r#"(evil-object-cmd "change" "i" "word")"#,
+            r#"(evil-object-cmd "delete" "i" "word")"#,
+            "(evil-open-below)",
+            "(evil-open-above)",
+            "(evil-delete-line)",
+        ] {
+            let cmds = e.eval(expr).unwrap().commands;
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, EditorCommand::Message(m) if m == "Buffer is read-only")),
+                "{expr} should report read-only: {cmds:?}"
+            );
+            assert!(
+                !cmds.iter().any(|c| matches!(
+                    c,
+                    EditorCommand::EvilInsertState
+                        | EditorCommand::KillRegionBetween { .. }
+                        | EditorCommand::DeleteRegion { .. }
+                        | EditorCommand::ReplaceRegion { .. }
+                        | EditorCommand::Newline
+                        | EditorCommand::OpenLine
+                        | EditorCommand::GotoChar(_)
+                )),
+                "{expr} must not enter insert, mutate, or jump point on read-only: {cmds:?}"
+            );
+        }
+
+        // Yank still works on read-only buffers.
+        let yank_cmds = e
+            .eval(r#"(evil-operate "yank" 0 "" (lambda () (evil-motion "w")))"#)
+            .unwrap()
+            .commands;
+        assert!(
+            yank_cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::KillRingSave)),
+            "yank should still work on read-only buffers: {yank_cmds:?}"
+        );
+    }
 }

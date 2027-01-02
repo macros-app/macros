@@ -2017,4 +2017,66 @@ Body text.
             );
         }
     }
+
+    #[test]
+    fn org_babel_refuses_read_only_buffers_without_executing() {
+        let sentinel = std::env::temp_dir().join(format!(
+            "macros-org-babel-ro-sentinel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sentinel);
+
+        let block_doc = format!(
+            "#+begin_src bash\ntouch {}\necho HI\n#+end_src\n",
+            sentinel.display()
+        );
+        let e = engine_at("b.org", "/tmp/b.org", &block_doc, 17, 1);
+        e.set_snapshot(EditorSnapshot {
+            name: "b.org".into(),
+            path: "/tmp/b.org".into(),
+            text: Rope::from_str(&block_doc),
+            point: 17,
+            line: 1,
+            read_only: true,
+            ..Default::default()
+        });
+        let block_cmds = e.eval("(org-babel-execute)").unwrap().commands;
+        assert!(
+            block_cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::Message(m) if m == "Buffer is read-only")),
+            "org-babel-execute should report read-only: {block_cmds:?}"
+        );
+        assert!(
+            !block_cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::ReplaceRegion { .. })),
+            "org-babel-execute must not mutate read-only buffer: {block_cmds:?}"
+        );
+
+        let inline_doc = format!(
+            "Run src_bash{{touch {}; echo HI}} here.\n",
+            sentinel.display()
+        );
+        e.set_snapshot(EditorSnapshot {
+            name: "b.org".into(),
+            path: "/tmp/b.org".into(),
+            text: Rope::from_str(&inline_doc),
+            point: 6,
+            line: 0,
+            read_only: true,
+            ..Default::default()
+        });
+        let inline_cmds = e.eval("(org-babel-execute-inline)").unwrap().commands;
+        assert!(
+            inline_cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::Message(m) if m == "Buffer is read-only")),
+            "org-babel-execute-inline should report read-only: {inline_cmds:?}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "read-only org-babel must not execute external shell code"
+        );
+    }
 }

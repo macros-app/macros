@@ -370,7 +370,8 @@ impl Editor {
     /// `C-x C-q` (Emacs `read-only-mode`): toggle whether the buffer's text can
     /// be changed. The mode line shows `%%` while it can't.
     pub(super) fn toggle_read_only(&mut self, cx: &mut Context<Self>) {
-        if self.active.special.is_some() || self.active.grid.is_some() {
+        if self.active.special.is_some() && self.active.grid.is_none() && self.active.hex.is_none()
+        {
             self.echo(
                 format!("{} has its own editing rules", self.active.name),
                 cx,
@@ -378,6 +379,11 @@ impl Editor {
             return;
         }
         self.active.read_only = !self.active.read_only;
+        if self.active.read_only
+            && let Some(g) = self.active.grid.as_deref_mut()
+        {
+            g.view.edit = None;
+        }
         let state = if self.active.read_only {
             "enabled"
         } else {

@@ -2493,7 +2493,7 @@ impl Editor {
             path: doc.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
             modified: doc.modified,
             read_only: doc.read_only,
-            can_toggle_read_only: doc.special.is_none() && doc.grid.is_none(),
+            can_toggle_read_only: doc.special.is_none() || doc.grid.is_some() || doc.hex.is_some(),
             is_active: doc.id == self.active.id,
             other_local_count,
         })

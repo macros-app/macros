@@ -9,7 +9,8 @@
 ;; i"/a" (and '/`) — the quote pair on the current line containing point, else
 ;; the next pair to the right; quotes pair up left to right (escapes ignored).
 (define (evil-object-quote qch inner)
-  (let* ((b (line-bounds)) (ls (car b)) (le (cadr b)) (p (point))
+  (let* ((b (line-bounds))
+         (ls (max (point-min) (car b))) (le (min (point-max) (cadr b))) (p (point))
          (positions (let loop ((i ls) (acc '()))
                       (cond ((>= i le) (reverse acc))
                             ((equal? (buffer-substring i (+ i 1)) qch) (loop (+ i 1) (cons i acc)))
@@ -88,17 +89,19 @@
 ;; Deletes go through kill-region-between (register + clipboard, like d/x);
 ;; yanks select-then-save so the kill ring and OS clipboard both get it.
 (define (evil-object-cmd op kind obj)
-  (let* ((typed (evil-object-range-typed kind obj))
-         (r (and typed (cons (cadr typed) (caddr typed)))))
-    (when (and r (< (car r) (cdr r)))
-      (let ((s (car r)) (e (cdr r)))
-        (if (equal? (car typed) "line") (evil-set-linewise) (evil-set-charwise))
-        (cond ((equal? op "delete") (kill-region-between s e))
-              ((equal? op "change") (kill-region-between s e) (evil-insert-state))
-              ((equal? op "yank")   (set-region s e) (kill-ring-save) (goto-char s))
-              ;; Visual is inclusive of the char under the cursor, so park the
-              ;; cursor ON the object's last char, not just past it.
-              ((equal? op "select") (set-region s (grapheme-backward e))))))))
+  (if (and (buffer-read-only?) (or (equal? op "delete") (equal? op "change")))
+      (message "Buffer is read-only")
+      (let* ((typed (evil-object-range-typed kind obj))
+             (r (and typed (cons (cadr typed) (caddr typed)))))
+        (when (and r (< (car r) (cdr r)))
+          (let ((s (car r)) (e (cdr r)))
+            (if (equal? (car typed) "line") (evil-set-linewise) (evil-set-charwise))
+            (cond ((equal? op "delete") (kill-region-between s e))
+                  ((equal? op "change") (kill-region-between s e) (evil-insert-state))
+                  ((equal? op "yank")   (set-region s e) (kill-ring-save) (goto-char s))
+                  ;; Visual is inclusive of the char under the cursor, so park the
+                  ;; cursor ON the object's last char, not just past it.
+                  ((equal? op "select") (set-region s (grapheme-backward e)))))))))
 
 ;; Object keys → object names; every (c/d/y) × (i/a) × key chord is generated
 ;; below, plus visual-mode `i <key>` / `a <key>` selection. b/B are the vim
@@ -163,9 +166,15 @@
 ;; Byte offset at char column `col` (clamped) on line `ln`.
 (define (evil-line-col-pos ln col) (pos-at-char-column ln col))
 
+;; First accessible line (0 unless narrowed).
+(define (evil-first-line) (line-of-pos (point-min)))
+
 ;; Target of a vertical motion to line `ln`, keeping point's column.
 (define (evil-vertical-target ln)
-  (evil-line-col-pos (max 0 (min ln (evil-last-line))) (char-column (point))))
+  (max (point-min)
+       (min (point-max)
+            (evil-line-col-pos (max (evil-first-line) (min ln (evil-last-line)))
+                               (char-column (point))))))
 
 ;; `w`/`W` under an operator: the n-th next word start, except that when the
 ;; last word moved over ends its line the range stops at that line's end (Vim:
@@ -306,7 +315,7 @@
 (evil-builtin-motion "k"
   (lambda (p n raw)
     (let ((ln (line-of-pos p)))
-      (and (> ln 0) (list "line" p (evil-vertical-target (- ln n)))))))
+      (and (> ln (evil-first-line)) (list "line" p (evil-vertical-target (- ln n)))))))
 (evil-builtin-motion "+"
   (lambda (p n raw)
     (let ((ln (line-of-pos p)))
@@ -315,7 +324,8 @@
 (evil-builtin-motion "-"
   (lambda (p n raw)
     (let ((ln (line-of-pos p)))
-      (and (> ln 0) (list "line" p (evil-first-nonblank-pos (evil-vertical-target (- ln n))))))))
+      (and (> ln (evil-first-line))
+           (list "line" p (evil-first-nonblank-pos (evil-vertical-target (- ln n))))))))
 ;; w / W: under `c` on a non-blank, Vim's cw acts like ce.
 (define (evil-word-motion p n bigword)
   (if (and (equal? *evil-op-name* "change") (not (evil-blank-pos? p)) (< p (line-end-pos p)))
@@ -338,20 +348,26 @@
   (lambda (p n raw) (evil-mres "exclusive" (evil-line-col-pos (line-of-pos p) (- n 1)))))
 (evil-builtin-motion "gg"
   (lambda (p n raw)
-    (list "line" p (evil-first-nonblank-pos
-                    (pos-at-char-column (if (> raw 0) (min (evil-last-line) (- raw 1)) 0) 0)))))
+    (let* ((first (evil-first-line))
+           (ln (if (> raw 0) (max first (min (evil-last-line) (- raw 1))) first)))
+      (list "line" p (evil-first-nonblank-pos
+                      (max (point-min) (pos-at-char-column ln 0)))))))
 (evil-builtin-motion "G"
   (lambda (p n raw)
-    (list "line" p (evil-first-nonblank-pos
-                    (pos-at-char-column (if (> raw 0) (min (evil-last-line) (- raw 1)) (evil-last-line)) 0)))))
+    (let* ((first (evil-first-line))
+           (last (evil-last-line))
+           (ln (if (> raw 0) (max first (min last (- raw 1))) last)))
+      (list "line" p (evil-first-nonblank-pos
+                      (max (point-min) (pos-at-char-column ln 0)))))))
 (evil-builtin-motion "%"
   (lambda (p n raw)
     (if (> raw 0)
-        ;; N% → line ceil(N × lines / 100), 1-based, over the real lines (not
-        ;; the phantom one after a trailing newline); `evil-last-line` is 0-based.
-        (let* ((nlines (+ (evil-last-line) 1))
+        ;; N% → line ceil(N × lines / 100), 1-based, over the accessible lines
+        ;; (excluding the phantom one after a trailing newline).
+        (let* ((first (evil-first-line))
+               (nlines (+ (- (evil-last-line) first) 1))
                (ln (min nlines (quotient (+ (* raw nlines) 99) 100))))
-          (list "line" p (pos-at-char-column (max 0 (- ln 1)) 0)))
+          (list "line" p (max (point-min) (pos-at-char-column (+ first (max 0 (- ln 1))) 0))))
         (let ((tg (evil-matchit-target))) (and tg (evil-mres "inclusive" tg))))))
 (for-each
  (lambda (which)
@@ -501,12 +517,15 @@
 ;; Apply operator `op` to [s, e) of kind "char"/"line".
 (define (evil-apply-operator op kind s e)
   (let ((builtin (hash-try-get *evil-builtin-operators* op)))
-    (if builtin
-        (builtin (equal? kind "line") s e (point))
+    (cond
+      ((and builtin (not (equal? op "yank")) (buffer-read-only?))
+       (message "Buffer is read-only"))
+      (builtin (builtin (equal? kind "line") s e (point)))
+      (else
         (let ((user (hash-try-get *evil-user-operators* op)))
           (if user
               (user kind s e)
-              (message (string-append "Unknown operator: " op)))))))
+              (message (string-append "Unknown operator: " op))))))))
 
 (evil-builtin-operator "delete"
   (lambda (line s e p)
@@ -573,7 +592,7 @@
                  (if (equal? kind "line") (evil-set-linewise) (evil-set-charwise))
                  (goto-char rb))
           (evil-apply-operator op kind rb re)))
-    (when (not (equal? op "change")) (evil-normal-state))))
+    (when (or (not (equal? op "change")) (buffer-read-only?)) (evil-normal-state))))
 
 ;; `=` — re-indent lines: structurally (tree-sitter indent queries, the Lisp
 ;; aligner) where the language has them, else to the previous line's indent.

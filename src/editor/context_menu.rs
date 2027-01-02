@@ -1683,7 +1683,10 @@ impl Editor {
                 if self.active.name == name {
                     self.toggle_read_only(cx);
                 } else if let Some(idx) = self.inactive_index(&name) {
-                    if self.inactive[idx].special.is_some() || self.inactive[idx].grid.is_some() {
+                    if self.inactive[idx].special.is_some()
+                        && self.inactive[idx].grid.is_none()
+                        && self.inactive[idx].hex.is_none()
+                    {
                         self.echo(format!("{name} has its own editing rules"), cx);
                     } else {
                         self.inactive[idx].read_only = !self.inactive[idx].read_only;
