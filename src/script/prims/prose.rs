@@ -119,6 +119,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     register_unary(reg, queue, "prose-set-word-goal", |n: usize| {
         EditorCommand::ProseOp(ProseOp::SetWordGoal(n))
     });
+    // `(prose-set-book-indent enabled)` — explicitly enable or disable book-style paragraph indents.
+    register_unary(reg, queue, "prose-set-book-indent", |enabled: bool| {
+        EditorCommand::ProseOp(ProseOp::SetBookIndent(enabled))
+    });
     // `(prose-goto-heading index)` — jump to the 0-based heading in `(prose-headings)`.
     register_unary(reg, queue, "prose-goto-heading", |idx: usize| {
         EditorCommand::ProseOp(ProseOp::GotoHeading(idx))

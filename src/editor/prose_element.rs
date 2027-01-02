@@ -1105,7 +1105,10 @@ fn snapshot_prose_state(
         } else {
             doc.selected_range.end
         };
-        let selection = if doc.selected_range.start < doc.selected_range.end {
+        let selection = if selected {
+            let r = editor.visual_region();
+            (r.start < r.end).then_some(r)
+        } else if doc.selected_range.start < doc.selected_range.end {
             Some(doc.selected_range.clone())
         } else {
             None

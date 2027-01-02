@@ -1120,3 +1120,160 @@ fn prose_drop_multiple_images_insert_cmd_and_corrupt_image_handling(cx: &mut Tes
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[gpui::test]
+fn prose_font_size_heading_inline_evil_visual_log_guard_and_chapter_fixes(cx: &mut TestAppContext) {
+    let (ed, _f) = setup(cx, "notes.md", "hello\n", "emacs");
+
+    // 1. `prose-set-font-size` and `prose-font-larger`/`smaller`/`reset` compose cleanly.
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking("(prose-mode)", cx);
+        e.run_script_blocking("(prose-set-font-size 22)", cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        let p = e.active.prose.as_deref().unwrap();
+        let steps = e.text_scale_steps(&e.active.name);
+        assert!((p.effective_font_size(steps) - 22.0).abs() < 0.01);
+    });
+    keys(&ed, cx, "ctrl-c +");
+    ed.read_with(cx, |e, _| {
+        let p = e.active.prose.as_deref().unwrap();
+        let steps = e.text_scale_steps(&e.active.name);
+        assert!(
+            p.effective_font_size(steps) > 22.0,
+            "C-c + after prose-set-font-size 22 must grow from 22px, not shrink"
+        );
+    });
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking("(prose-set-font-size 20)", cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        let p = e.active.prose.as_deref().unwrap();
+        let steps = e.text_scale_steps(&e.active.name);
+        assert!(
+            (p.effective_font_size(steps) - 20.0).abs() < 0.01,
+            "prose-set-font-size 20 should reset text_scale and apply exact 20px"
+        );
+    });
+    keys(&ed, cx, "ctrl-c 0");
+    ed.read_with(cx, |e, _| {
+        let p = e.active.prose.as_deref().unwrap();
+        assert_eq!(p.view.font_size, None);
+        assert_eq!(e.text_scale_steps(&e.active.name), 0);
+    });
+
+    // 2. Indented ATX headings (`  # Indented`) and bare headings (`#`) toggle cleanly.
+    ed.update(cx, |e, cx| {
+        e.prose_open_buffer("h.md".into(), "  # Indented\n".into(), cx);
+        e.goto(6, cx);
+    });
+    keys(&ed, cx, "ctrl-c 2");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "## Indented\n"
+    );
+    ed.update(cx, |e, cx| {
+        e.prose_open_buffer("h.md".into(), "#\n".into(), cx);
+        e.goto(1, cx);
+    });
+    keys(&ed, cx, "ctrl-c 1");
+    assert_eq!(ed.read_with(cx, |e, _| e.active.buffer.full_text()), "\n");
+
+    // 3. Underscore emphasis selection unwrap (`_hello_`, `__hello__`) and `***hello|***` exit.
+    ed.update(cx, |e, cx| {
+        e.prose_open_buffer("u.md".into(), "_hello_\n".into(), cx);
+        e.active.selected_range = 1..6;
+        e.active.selection_reversed = false;
+    });
+    keys(&ed, cx, "ctrl-c i");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "hello\n"
+    );
+    ed.update(cx, |e, cx| {
+        e.prose_open_buffer("u.md".into(), "__hello__\n".into(), cx);
+        e.active.selected_range = 2..7;
+        e.active.selection_reversed = false;
+    });
+    keys(&ed, cx, "ctrl-c b");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "hello\n"
+    );
+    ed.update(cx, |e, cx| {
+        e.prose_open_buffer("u.md".into(), "***hello*** after\n".into(), cx);
+        e.goto(8, cx);
+    });
+    keys(&ed, cx, "ctrl-c b");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.point()),
+        11,
+        "C-c b at ***hello|*** must exit past all closing asterisks"
+    );
+
+    // 4. `prose-mode` refuses internal log buffers (`*Messages*`).
+    ed.update(cx, |e, cx| {
+        e.echo("seed log", cx);
+        e.switch_to_buffer("*Messages*", cx);
+        e.run_script_blocking("(prose-mode)", cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.active.name, "*Messages*");
+        assert!(
+            e.active.prose.is_none(),
+            "*Messages* must not enter prose-mode"
+        );
+    });
+
+    // 5. `prose--create-chapter` keeps book-indent enabled when invoked twice.
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking(r#"(prose--create-chapter "Ch1")"#, cx);
+        e.run_script_blocking(r#"(prose--create-chapter "Ch1")"#, cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert!(
+            e.active.prose.as_deref().unwrap().view.book_indent,
+            "second prose--create-chapter must keep book-indent enabled"
+        );
+    });
+
+    // 6. `prose-editorial-note` (`C-c ;`) does not mutate or move cursor in read-only buffers.
+    ed.update(cx, |e, cx| {
+        e.prose_open_buffer("ro.md".into(), "Read only.\n".into(), cx);
+        e.goto(0, cx);
+        e.active.read_only = true;
+    });
+    keys(&ed, cx, "ctrl-c ;");
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.active.buffer.full_text(), "Read only.\n");
+        assert_eq!(e.point(), 0);
+    });
+
+    // 7. Evil Visual inclusive selection (`v l l`) wraps all 3 chars of `One` (not `On`).
+    let (evil_ed, _ef) = setup(cx, "evil.md", "# One\n", "evil");
+    evil_ed.update(cx, |e, cx| {
+        e.run_script_blocking("(prose-mode)", cx);
+        e.goto(2, cx);
+    });
+    settle(&evil_ed, cx);
+    keys(&evil_ed, cx, "v l l");
+    keys(&evil_ed, cx, "ctrl-c b");
+    assert_eq!(
+        evil_ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "# **One**\n"
+    );
+    keys(&evil_ed, cx, "ctrl-c i");
+    assert_eq!(
+        evil_ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "# ***One***\n"
+    );
+    keys(&evil_ed, cx, "ctrl-c k");
+    evil_ed.read_with(cx, |e, _| {
+        assert_eq!(e.active.buffer.full_text(), "# ***[One]()***\n");
+        assert!(matches!(e.evil, EvilState::Normal));
+    });
+}

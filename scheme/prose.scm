@@ -27,7 +27,8 @@
 ;; Writes: (prose-set-font "Georgia") (prose-set-font-size 18)
 ;;         (prose-set-column-width 700) (prose-set-focus "sentence")
 ;;         (prose-set-lens "rhythm") (prose-set-word-goal 1000)
-;;         (prose-goto-heading 0) (prose-find-file "post.md")
+;;         (prose-set-book-indent #t) (prose-goto-heading 0)
+;;         (prose-find-file "post.md")
 ;; Hook: prose-mode-hook runs once when a buffer enters prose mode.
 
 ;; --- Register Rust commands for M-x -----------------------------------------
@@ -69,9 +70,11 @@
 ;; --- Extra formatting helper -------------------------------------------------
 
 (define-command (prose-editorial-note)
-  (let ((p (point)))
-    (insert "<!--  -->")
-    (goto-char (+ p 5))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((p (point)))
+        (insert "<!--  -->")
+        (goto-char (+ p 5)))))
 
 ;; --- Prompts -----------------------------------------------------------------
 
@@ -137,7 +140,7 @@
                  "\"We're late,\" she said, leaning against the salt-crusted rail.\n")))
     (prose-open-buffer buf-name body)
     (end-of-buffer)
-    (prose-toggle-book-indent)
+    (prose-set-book-indent #t)
     (prose-set-word-goal 1500)))
 
 (define-command (prose-demo)

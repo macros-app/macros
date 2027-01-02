@@ -434,7 +434,9 @@ pub fn parse_markdown(text: &str) -> ParsedProse {
         prev_non_blank_was_paragraph = true;
     }
 
-    // Fill per-section word counts for the outline rail.
+    // Fill per-section prose word counts for the outline rail, using the same
+    // block filtering as `compute_stats` (excluding code blocks, HTML comments,
+    // frontmatter, scene breaks, and Markdown syntax markers).
     for idx in 0..headings.len() {
         let start = headings[idx].start;
         let level = headings[idx].level;
@@ -442,7 +444,30 @@ pub fn parse_markdown(text: &str) -> ParsedProse {
             .iter()
             .find(|h| h.level <= level)
             .map_or(text.len(), |h| h.start);
-        headings[idx].section_words = crate::prose::stats::count_words(&text[start..end]);
+        let mut words = 0usize;
+        for block in &blocks {
+            let br = block.range();
+            if br.start < start || br.start >= end {
+                continue;
+            }
+            words += match block {
+                ProseBlock::Frontmatter(_)
+                | ProseBlock::Blank { .. }
+                | ProseBlock::CodeBlock { .. }
+                | ProseBlock::SceneBreak { .. }
+                | ProseBlock::Comment { .. } => 0,
+                ProseBlock::Heading { content, .. }
+                | ProseBlock::ListItem { content, .. }
+                | ProseBlock::FootnoteDef { content, .. } => {
+                    crate::prose::stats::count_words(&text[content.clone()])
+                }
+                ProseBlock::Image { alt, .. } => crate::prose::stats::count_words(alt),
+                ProseBlock::Paragraph { range, .. } | ProseBlock::Blockquote { range, .. } => {
+                    crate::prose::stats::count_words(&text[range.clone()])
+                }
+            };
+        }
+        headings[idx].section_words = words;
     }
 
     ParsedProse {
@@ -568,7 +593,7 @@ fn is_fence_close(trimmed: &str, ch: char, min_len: usize) -> bool {
     count >= min_len && trimmed[count..].trim().is_empty()
 }
 
-fn parse_atx_heading(line: &str) -> Option<(u8, usize)> {
+pub(crate) fn parse_atx_heading(line: &str) -> Option<(u8, usize)> {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() && i < 3 && bytes[i] == b' ' {
@@ -1067,5 +1092,36 @@ mod tests {
                 assert!(line.is_char_boundary(sp.content.end));
             }
         }
+    }
+
+    #[test]
+    fn heading_section_words_exclude_code_blocks_and_comments() {
+        let doc = "\
+---
+title: Ignored Frontmatter Words
+---
+
+# One
+
+Hello world.
+
+```rust
+fn ignored_code() { let a = 1; let b = 2; }
+```
+
+<!-- ignored editorial note words -->
+
+## Two
+
+Three words here.
+";
+        let parsed = parse_markdown(doc);
+        let stats = crate::prose::stats::compute_stats(doc, &parsed);
+        assert_eq!(stats.words, 7);
+        assert_eq!(parsed.headings.len(), 2);
+        assert_eq!(parsed.headings[0].title, "One");
+        assert_eq!(parsed.headings[0].section_words, 7);
+        assert_eq!(parsed.headings[1].title, "Two");
+        assert_eq!(parsed.headings[1].section_words, 4);
     }
 }

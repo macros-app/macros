@@ -443,6 +443,11 @@ impl Editor {
         self.emacs.text_scale.get(buffer).copied().unwrap_or(0)
     }
 
+    /// Clear any buffer-local text-scale steps on the active buffer quietly.
+    pub(super) fn clear_active_text_scale(&mut self) {
+        self.emacs.text_scale.remove(&self.active.name);
+    }
+
     /// The scaled `(font size, line height)` for a pane showing `buffer`, or
     /// `None` when the buffer isn't scaled (the pane inherits the window's).
     pub(super) fn buffer_text_style(&self, buffer: &str, cx: &gpui::App) -> Option<(f32, f32)> {
