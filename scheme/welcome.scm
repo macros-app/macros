@@ -747,7 +747,7 @@
 (define-key "evil-normal:welcome-mode" "h" 'backward-char)
 (define-key "evil-normal:welcome-mode" "l" 'forward-char)
 (define-key "evil-normal:welcome-mode" "w" 'forward-word-start)
-(define-key "evil-normal:welcome-mode" "b" 'backward-word)
+(define-key "evil-normal:welcome-mode" "b" 'backward-word-start)
 (define-key "evil-normal:welcome-mode" "0" 'move-beginning-of-line)
 (define-key "evil-normal:welcome-mode" "$" 'move-end-of-line)
 

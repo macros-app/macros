@@ -301,6 +301,10 @@ impl Editor {
     /// lines — vim's blockwise `I`/`A`. Escape (→ [`Self::evil_normal_state`])
     /// collapses the cursors back to one.
     pub(super) fn evil_visual_insert(&mut self, at_eol: bool, cx: &mut Context<Self>) {
+        if self.refuse_read_only(cx) {
+            self.evil_normal_state(cx);
+            return;
+        }
         let region = self.visual_region();
         let first = self.active.buffer.line_index_at_byte(region.start);
         // `region.end` is the start of the line after the last selected line
@@ -406,6 +410,10 @@ impl Editor {
     /// multiple-cursors machinery — vim's block-wise insert. Escape collapses the
     /// cursors back to one.
     pub(super) fn evil_block_insert(&mut self, append: bool, cx: &mut Context<Self>) {
+        if self.refuse_read_only(cx) {
+            self.evil_normal_state(cx);
+            return;
+        }
         let Some(rect) = self.block_rect() else {
             return;
         };
@@ -431,6 +439,10 @@ impl Editor {
     /// copy it to the kill ring + system clipboard, and return to Normal with the
     /// cursor at the block's top-left.
     pub(super) fn evil_block_delete(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_read_only(cx) {
+            self.evil_normal_state(cx);
+            return;
+        }
         let Some(rect) = self.block_rect() else {
             return;
         };
@@ -445,6 +457,10 @@ impl Editor {
     /// Insert, so the replacement text lands on all rows at once — vim's
     /// block-wise change. Escape collapses the cursors back to one.
     pub(super) fn evil_block_change(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_read_only(cx) {
+            self.evil_normal_state(cx);
+            return;
+        }
         let Some(rect) = self.block_rect() else {
             return;
         };
@@ -473,6 +489,10 @@ impl Editor {
     /// `[left, right]` columns of each row, rows shorter than `left` untouched),
     /// then return to Normal at the block's top-left.
     pub(super) fn evil_block_replace(&mut self, ch: &str, cx: &mut Context<Self>) {
+        if self.refuse_read_only(cx) {
+            self.evil_normal_state(cx);
+            return;
+        }
         let Some(rect) = self.block_rect() else {
             return;
         };

@@ -118,6 +118,18 @@ impl Registers {
         }
     }
 
+    /// Drop the `last_written` tracker (e.g. after a black-hole `"_` kill so a
+    /// following `evil-set-charwise` / `-linewise` cannot mutate an earlier
+    /// register's linewise flag).
+    pub fn clear_last_written(&mut self) {
+        self.last_written.clear();
+    }
+
+    /// Whether the most recent kill wrote to any stored register.
+    pub fn has_last_written(&self) -> bool {
+        !self.last_written.is_empty()
+    }
+
     /// `evil-set-linewise` / `-charwise` after a kill: mark what it wrote. A
     /// line-wise delete that went to `-` (the buffer's last line, which has no
     /// newline) belongs in the numbered history instead.
@@ -203,5 +215,15 @@ mod tests {
         assert_eq!(display_value("x\ny"), "x^Jy");
         assert!(is_register('a') && is_register('+') && is_register(':'));
         assert!(!is_register('!'));
+
+        // Black-hole clear_last_written prevents a subsequent charwise/linewise
+        // call from mutating an earlier register's linewise flag.
+        r.record(KillKind::Yank, Some('a'), "first line\n");
+        r.set_linewise_last(true);
+        assert!(r.get('a').unwrap().linewise);
+        r.clear_last_written();
+        assert!(!r.has_last_written());
+        r.set_linewise_last(false);
+        assert!(r.get('a').unwrap().linewise);
     }
 }

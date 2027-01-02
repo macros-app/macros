@@ -1201,12 +1201,16 @@ impl Editor {
             HelixPasteAfter => self.helix_paste(true, cx),
             HelixPasteBefore => self.helix_paste(false, cx),
             EvilSetLinewise => {
-                self.evil_yank_linewise = true;
-                self.vim.registers.set_linewise_last(true);
+                if self.vim.registers.has_last_written() {
+                    self.evil_yank_linewise = true;
+                    self.vim.registers.set_linewise_last(true);
+                }
             }
             EvilSetCharwise => {
-                self.evil_yank_linewise = false;
-                self.vim.registers.set_linewise_last(false);
+                if self.vim.registers.has_last_written() {
+                    self.evil_yank_linewise = false;
+                    self.vim.registers.set_linewise_last(false);
+                }
             }
             EvilUseRegister(r) => self.evil_use_register(&r, cx),
             EvilInsertRegister(r) => self.evil_insert_register(&r, cx),

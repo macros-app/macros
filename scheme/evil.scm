@@ -47,6 +47,7 @@
     ("shift-o" evil-open-above)            ; O
     ;; edit
     ("x" evil-delete-char)                 ; x — delete char (into register)
+    ("shift-x" evil-delete-char-backward)  ; X — delete char before cursor
     ("r" evil-replace-char)                ; r<char> — replace char under cursor
     ("s" evil-substitute-char)             ; s — substitute char
     ("shift-s" evil-change-line)           ; S — substitute line (= cc)
@@ -455,7 +456,9 @@
 (define *evil-collection-modes*
   (list "magit-status" "magit-log-mode" "dired-mode" "dired-sidebar-mode"
         "ibuffer-mode" "grep-mode" "occur-mode" "compile-mode"
-        "diagnostics-mode" "help-mode" "diff-mode" "welcome-mode" "multiplexer-mode"
+        "diagnostics-mode" "help-mode" "diff-mode" "ediff-mode"
+        "vundo-mode" "shell-output-mode" "async-shell-mode"
+        "skim-source-mode" "plot-mode" "welcome-mode" "multiplexer-mode"
         "org-roam-backlinks-mode" "org-roam-unlinked-mode"
         "org-roam-graph-mode" "org-agenda-mode" "org-columns-mode"))
 (define (evil-set-collection-modes! modes) (set! *evil-collection-modes* modes))
@@ -505,7 +508,9 @@
   (modal-collection-bind-readonly-motion "evil-normal:" mode))
 
 (for-each evil-collection-bind-readonly-motion
-          (list "compile-mode" "grep-mode" "occur-mode"))
+          (list "compile-mode" "grep-mode" "occur-mode"
+                "diff-mode" "help-mode" "shell-output-mode"
+                "async-shell-mode" "skim-source-mode"))
 
 ;; Selecting text in a special buffer from the keyboard (evil or helix): `v` /
 ;; `V`, when the buffer leaves them unbound, start a charwise / linewise
@@ -536,7 +541,8 @@
 ;; `3yy` = three lines, `2fx` = second x). Everything else under a count simply
 ;; repeats (`3w`, `3dw`, …), squashed into one undo step by the core.
 (for-each set-count-aware!
-          '(evil-delete-line evil-yank-line evil-change-line evil-delete-char
+          '(evil-delete-line evil-yank-line evil-change-line
+            evil-delete-char evil-delete-char-backward
             evil-join-line evil-goto-first-line evil-goto-last-line
             evil-replace-char indent-region outdent-region
             evil-find-char-forward evil-find-char-backward

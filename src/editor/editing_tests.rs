@@ -538,3 +538,47 @@ fn tab_indented_lines_paint_expanded_and_scroll_by_display_columns(cx: &mut Test
         );
     });
 }
+
+#[gpui::test]
+fn evil_black_hole_delete_preserves_named_register_linewise_and_visual_block_guards_read_only(
+    cx: &mut TestAppContext,
+) {
+    let (ed, vcx) = setup(cx, "first line\nsecond line\n");
+    ed.update(vcx, |e, cx| e.run_script_blocking("(evil-mode)", cx));
+
+    // `"a yy` yanks linewise into register `a`; `"_ dw` deletes into black hole
+    // without clearing `a`'s linewise flag; `j "a p` pastes linewise below.
+    press(&ed, vcx, "\" a y y");
+    press(&ed, vcx, "\" _ d w");
+    press(&ed, vcx, "j \" a p");
+    assert_eq!(text(&ed, vcx), "line\nsecond line\nfirst line\n");
+
+    // Visual line `I`/`A` and visual block `c`/`s`/`I`/`A`/`d`/`r` refuse
+    // read-only buffers cleanly without entering Insert or adding extra cursors.
+    ed.update(vcx, |e, cx| {
+        e.active.read_only = true;
+        e.evil_normal_state(cx);
+        e.collapse_to(0);
+    });
+    let snapshot = text(&ed, vcx);
+    for seq in [
+        "V j I",
+        "V j A",
+        "C-v j l c",
+        "C-v j l s",
+        "C-v j l I",
+        "C-v j l A",
+        "C-v j l d",
+        "C-v j l r *",
+    ] {
+        press(&ed, vcx, seq);
+        ed.read_with(vcx, |e, _| {
+            assert!(e.evil == EvilState::Normal, "{seq} must return to Normal");
+            assert!(
+                e.extra_cursors.is_empty(),
+                "{seq} must not spawn extra cursors on read-only"
+            );
+        });
+        assert_eq!(text(&ed, vcx), snapshot, "{seq} must not edit read-only");
+    }
+}
