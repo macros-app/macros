@@ -254,9 +254,10 @@
                 (loop (cdr es) applied (+ skipped 1))))))))
 
 ;; Apply state while the chain runs: 0 results buffer, 1 queue of
-;; (buffer . edits) still to visit, 2 applied record indices, 3 skipped count,
-;; 4 files written, 5 buffers modified, 6 alist index -> new text, 7 the
-;; results buffer's cursor line (restored after the redraw).
+;; (buffer . edits) still to visit, 2 applied record indices, 3 skipped count
+;; (source changed/gone), 4 files written, 5 buffers modified, 6 alist index ->
+;; new text, 7 the results buffer's cursor line (restored after the redraw),
+;; 8 skipped count (read-only buffers).
 (define *results-apply* #f)
 (define (results-apply-get k) (list-ref *results-apply* k))
 (define (results-apply-put k v)
@@ -286,7 +287,8 @@
           (begin
             (set! *results-apply* (list name buffers '() gone 0 0
                                         (map (lambda (p) (cons (car p) (cadr p))) parsed)
-                                        (buffer-line)))
+                                        (buffer-line)
+                                        0))
             (for-each (lambda (f)
                         (let ((res (results-apply-file (car f) (cdr f))))
                           (results-note-applied (car res) (cdr res)
@@ -341,14 +343,18 @@
     (let* ((queue (results-apply-get 1)) (group (car queue))
            (edits (sort (cdr group) (lambda (a b) (> (list-ref a 1) (list-ref b 1))))))
       (results-apply-put 1 (cdr queue))
-      (if (not (equal? (current-buffer) (car group)))
-          (results-note-applied '() (length edits) 0 0)
+      (cond
+        ((not (equal? (current-buffer) (car group)))
+         (results-note-applied '() (length edits) 0 0))
+        ((buffer-read-only?)
+         (results-apply-put 8 (+ (results-apply-get 8) (length edits))))
+        (else
           (let loop ((es edits) (applied '()) (skipped 0))
             (cond
               ((null? es) (results-note-applied applied skipped 0 (if (null? applied) 0 1)))
               ((results-patch-buffer-line (car es))
                (loop (cdr es) (cons (car (car es)) applied) skipped))
-              (else (loop (cdr es) applied (+ skipped 1))))))
+              (else (loop (cdr es) applied (+ skipped 1)))))))
       (results-apply-next))))
 
 ;; Return to the results buffer, fold the applied texts into its records, and
@@ -357,7 +363,7 @@
   (let* ((name (results-apply-get 0)) (applied (results-apply-get 2))
          (skipped (results-apply-get 3)) (files (results-apply-get 4))
          (buffers (results-apply-get 5)) (texts (results-apply-get 6))
-         (line (results-apply-get 7))
+         (line (results-apply-get 7)) (ro-skipped (results-apply-get 8))
          (records (results-records (results-spec name)))
          (n (length applied)))
     (set! *results-apply* #f)
@@ -376,6 +382,10 @@
                             (if (> skipped 0)
                                 (string-append "; " (int->string skipped)
                                                " skipped: source changed since the search")
+                                "")
+                            (if (> ro-skipped 0)
+                                (string-append "; " (int->string ro-skipped)
+                                               " skipped: buffer is read-only")
                                 "")))))
 
 ;; --- keymaps ---------------------------------------------------------------------

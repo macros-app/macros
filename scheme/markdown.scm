@@ -314,14 +314,17 @@
 
 ;; --- emphasis helpers -------------------------------------------------------
 (define (md-wrap-region left right)
-  (if (region-active?)
-      (let ((s (region-beginning)) (e (region-end)))
-        (replace-region s e (string-append left (buffer-substring s e) right)))
+  (cond
+    ((buffer-read-only?) (message "Buffer is read-only"))
+    ((region-active?)
+     (let ((s (region-beginning)) (e (region-end)))
+       (replace-region s e (string-append left (buffer-substring s e) right))))
+    (else
       ;; `point` is the pre-command snapshot (the insert is queued), so land
       ;; between the delimiters relative to where they were inserted.
       (let ((p (point)))
         (insert (string-append left right))
-        (goto-char (+ p (utf8-length left))))))
+        (goto-char (+ p (utf8-length left)))))))
 
 (define-command (md-bold)   (md-wrap-region "**" "**"))
 (define-command (md-italic) (md-wrap-region "*" "*"))

@@ -1949,4 +1949,72 @@ Body text.
             );
         }
     }
+
+    #[test]
+    fn markdown_wrap_and_org_table_commands_guard_read_only_buffers() {
+        let (e, _rx) = ScriptEngine::new();
+        for m in ["markdown", "org"] {
+            crate::script::tests::helpers::load_with_deps(&e, m);
+        }
+
+        e.set_snapshot(EditorSnapshot {
+            name: "doc.md".into(),
+            path: "/tmp/doc.md".into(),
+            text: Rope::from_str("hello world\n"),
+            point: 0,
+            read_only: true,
+            ..Default::default()
+        });
+        for cmd in ["(md-bold)", "(md-italic)", "(md-code)"] {
+            let cmds = e.eval(cmd).unwrap().commands;
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, EditorCommand::Message(m) if m == "Buffer is read-only")),
+                "{cmd} should echo read-only: {cmds:?}"
+            );
+            assert!(
+                !cmds.iter().any(|c| matches!(
+                    c,
+                    EditorCommand::Insert(_)
+                        | EditorCommand::ReplaceRegion { .. }
+                        | EditorCommand::GotoChar(_)
+                )),
+                "{cmd} must not insert or shift point on read-only: {cmds:?}"
+            );
+        }
+
+        e.set_snapshot(EditorSnapshot {
+            name: "tbl.org".into(),
+            path: "/tmp/tbl.org".into(),
+            text: Rope::from_str("| a | b |\n| 1 | 2 |\n#+TBLFM: $2=$1*2\n"),
+            point: 2,
+            line: 0,
+            read_only: true,
+            ..Default::default()
+        });
+        for cmd in [
+            "(org-table-align)",
+            "(org-table-insert-row)",
+            "(org-table-delete-row)",
+            "(org-table-insert-column)",
+            "(org-table-delete-column)",
+            "(org-table-move-row-down)",
+            "(org-table-move-column-right)",
+            "(org-table-recalculate)",
+        ] {
+            let cmds = e.eval(cmd).unwrap().commands;
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, EditorCommand::Message(m) if m == "Buffer is read-only")),
+                "{cmd} should echo read-only: {cmds:?}"
+            );
+            assert!(
+                !cmds.iter().any(|c| matches!(
+                    c,
+                    EditorCommand::ReplaceRegion { .. } | EditorCommand::GotoChar(_)
+                )),
+                "{cmd} must not mutate or move point on read-only: {cmds:?}"
+            );
+        }
+    }
 }

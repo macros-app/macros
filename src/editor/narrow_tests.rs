@@ -260,3 +260,18 @@ fn org_narrow_to_subtree(cx: &mut TestAppContext) {
         "a subtree holds its children"
     );
 }
+
+#[gpui::test]
+fn set_selections_clamps_to_narrowed_region(cx: &mut TestAppContext) {
+    let (ed, vcx) = setup(cx, "t.txt", "TOP\nmid1\nmid2\nBOT\n");
+    run(&ed, vcx, "(narrow-to-region 4 14)");
+    run(&ed, vcx, "(set-selections (list 0 18 1 17))");
+    ed.read_with(vcx, |e, _| {
+        assert_eq!(e.active.selected_range, 4..14);
+        assert_eq!(e.extra_cursors.len(), 1);
+        let extra_anchor = e.script.marker_pos(e.extra_cursors[0].anchor);
+        let extra_head = e.script.marker_pos(e.extra_cursors[0].head);
+        assert_eq!(extra_anchor, Some(4));
+        assert_eq!(extra_head, Some(14));
+    });
+}
