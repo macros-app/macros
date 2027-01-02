@@ -107,7 +107,7 @@ impl Workspace {
             "icons/layers.svg"
         };
         let has_subtitle = view.trigger_subtitle.is_some();
-        let height = px(if has_subtitle { 34. } else { 32. });
+        let height = px(if has_subtitle { 30. } else { 28. });
         #[cfg(test)]
         let trigger_bounds_tracker = {
             let bounds_slot = self.switcher_trigger_bounds.clone();
@@ -462,7 +462,7 @@ impl Workspace {
                 .child(
                     gpui::svg()
                         .path("icons/plus.svg")
-                        .size(px(15.))
+                        .size(px(14.))
                         .text_color(icon_color),
                 );
             if plus_menu_open {
@@ -474,7 +474,7 @@ impl Workspace {
                 .relative()
                 .occlude()
                 .flex_none()
-                .size(px(30.))
+                .size(px(28.))
                 .p(px(1.))
                 .rounded(px(8.))
                 .rounded_smoothing_ios()
@@ -497,7 +497,7 @@ impl Workspace {
             .relative()
             .occlude()
             .flex_none()
-            .size(px(30.))
+            .size(px(28.))
             .rounded(px(8.))
             .rounded_smoothing_ios()
             .border_1()
@@ -519,7 +519,7 @@ impl Workspace {
             .child(
                 gpui::svg()
                     .path("icons/plus.svg")
-                    .size(px(15.))
+                    .size(px(14.))
                     .text_color(icon_color),
             );
         if plus_menu_open {
@@ -798,7 +798,7 @@ impl Workspace {
         .absolute()
         .inset_0();
 
-        let icon_el = crate::tab_icons::render_stacked_tab_icons(&tab.icons, 22., tab.dimmed);
+        let icon_el = crate::tab_icons::render_stacked_tab_icons(&tab.icons, 20., tab.dimmed);
         let label_el = if let Some(subtitle) = &tab.subtitle {
             div()
                 .flex_1()
@@ -902,7 +902,7 @@ impl Workspace {
             .relative()
             .flex_none()
             .w(px(TITLEBAR_TAB_WIDTH))
-            .h(px(32.))
+            .h(px(28.))
             .rounded(px(8.))
             .rounded_smoothing_ios()
             .text_size(px(12.5))

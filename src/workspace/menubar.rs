@@ -199,7 +199,7 @@ impl Workspace {
                 .child(
                     gpui::svg()
                         .path("icons/menu.svg")
-                        .size(px(15.))
+                        .size(px(14.))
                         .text_color(icon_color),
                 );
             if self.compact_menu_open {
@@ -209,7 +209,7 @@ impl Workspace {
                 .id("titlebar-compact-menu-trigger")
                 .group(group_name)
                 .flex_none()
-                .size(px(32.))
+                .size(px(28.))
                 .p(px(1.))
                 .rounded(px(8.))
                 .rounded_smoothing_ios()
@@ -233,7 +233,7 @@ impl Workspace {
             let mut btn = div()
                 .id("titlebar-compact-menu-trigger")
                 .flex_none()
-                .size(px(32.))
+                .size(px(28.))
                 .rounded(px(8.))
                 .rounded_smoothing_ios()
                 .border_1()
@@ -258,7 +258,7 @@ impl Workspace {
                 .child(
                     gpui::svg()
                         .path("icons/menu.svg")
-                        .size(px(15.))
+                        .size(px(14.))
                         .text_color(icon_color),
                 );
             if self.compact_menu_open {

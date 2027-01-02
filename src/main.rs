@@ -101,7 +101,7 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
             appears_transparent: true,
             // Vertically center the 12px macOS traffic lights inside
             // the 40px custom title bar (`(40 - 12) / 2 = 14`).
-            traffic_light_position: Some(gpui::point(px(15.), px(17.))),
+            traffic_light_position: Some(gpui::point(px(14.), px(14.))),
         }),
         app_owns_titlebar_drag: cfg!(target_os = "macos"),
         // Linux ignores `appears_transparent`; the equivalent is asking
