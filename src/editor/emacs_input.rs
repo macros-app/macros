@@ -501,6 +501,9 @@ impl Editor {
     // --- quoted-insert -------------------------------------------------------
 
     fn quoted_insert_arm(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_read_only(cx) {
+            return;
+        }
         let count = self.emacs.prefix_arg.unwrap_or(1).clamp(1, 10_000) as usize;
         self.emacs.quoted = Some(QuotedInsert {
             digits: String::new(),

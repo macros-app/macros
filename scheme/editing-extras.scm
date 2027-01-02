@@ -175,38 +175,46 @@
 
 ;; C-M-t: swap the sexps before and after point; point ends after both.
 (define (transpose-sexps)
-  (let* ((p (point))
-         (next-end (sexp-forward-pos p))
-         (next-start (if (< next-end 0) -1 (sexp-backward-pos next-end)))
-         (prev-start (sexp-backward-pos p))
-         (prev-end (if (< prev-start 0) -1 (sexp-forward-pos prev-start))))
-    (if (and (>= prev-start 0) (>= next-start 0) (<= prev-end next-start) (< prev-start next-start))
-        (begin
-          (replace-region prev-start next-end
-                          (string-append (buffer-substring next-start next-end)
-                                         (buffer-substring prev-end next-start)
-                                         (buffer-substring prev-start prev-end)))
-          (goto-char next-end))
-        (message "Don't have two things to transpose"))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((p (point))
+             (next-end (sexp-forward-pos p))
+             (next-start (if (< next-end 0) -1 (sexp-backward-pos next-end)))
+             (prev-start (sexp-backward-pos p))
+             (prev-end (if (< prev-start 0) -1 (sexp-forward-pos prev-start))))
+        (if (and (>= prev-start 0) (>= next-start 0) (<= prev-end next-start) (< prev-start next-start))
+            (begin
+              (replace-region prev-start next-end
+                              (string-append (buffer-substring next-start next-end)
+                                             (buffer-substring prev-end next-start)
+                                             (buffer-substring prev-start prev-end)))
+              (goto-char next-end))
+            (message "Don't have two things to transpose")))))
 
 ;; --- whitespace and lines -----------------------------------------------------------
 ;; M-\: delete all spaces and tabs around point.
 (define (delete-horizontal-space)
-  (let* ((mx (point-max))
-         (s (let loop ((i (point)))
-              (if (and (> i 0) (extras--blank? (buffer-substring (- i 1) i))) (loop (- i 1)) i)))
-         (e (let loop ((i (point)))
-              (if (and (< i mx) (extras--blank? (buffer-substring i (+ i 1)))) (loop (+ i 1)) i))))
-    (when (< s e) (delete-region s e))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((lo (point-min))
+             (mx (point-max))
+             (s (let loop ((i (point)))
+                  (if (and (> i lo) (extras--blank? (buffer-substring (- i 1) i))) (loop (- i 1)) i)))
+             (e (let loop ((i (point)))
+                  (if (and (< i mx) (extras--blank? (buffer-substring i (+ i 1)))) (loop (+ i 1)) i))))
+        (when (< s e) (delete-region s e)))))
 
 ;; C-S-backspace: kill the whole line, newline included, wherever point is.
 (define (kill-whole-line)
-  (let* ((s (line-start-pos (point)))
-         (e (line-end-pos (point)))
-         (mx (point-max)))
-    (cond ((< e mx) (kill-region-between s (+ e 1)))
-          ((> s 0) (kill-region-between (- s 1) e))   ; last line: take the newline before
-          (else (kill-region-between s e)))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((lo (point-min))
+             (s (line-start-pos (point)))
+             (e (line-end-pos (point)))
+             (mx (point-max)))
+        (cond ((< e mx) (kill-region-between s (+ e 1)))
+              ((> s lo) (kill-region-between (- s 1) e))   ; last line: take the newline before
+              (else (kill-region-between s e))))))
 
 ;; delete-trailing-whitespace: strip trailing blanks from every line of the
 ;; region, or of the buffer — which also drops blank lines at its end.
@@ -215,7 +223,7 @@
   (if (buffer-read-only?)
       (message "Buffer is read-only")
       (let* ((whole (not (region-active?)))
-             (span (if whole (list 0 (point-max)) (extras--line-span (point) (point))))
+             (span (if whole (list (point-min) (point-max)) (extras--line-span (point) (point))))
              (s (car span)) (e (cadr span)) (p (point))
              (text (buffer-substring s e))
              (stripped (extras--strip-trailing text))
@@ -268,7 +276,7 @@
 (define (delete-duplicate-lines)
   (if (buffer-read-only?)
       (message "Buffer is read-only")
-      (let* ((span (if (region-active?) (extras--line-span (point) (point)) (list 0 (point-max))))
+      (let* ((span (if (region-active?) (extras--line-span (point) (point)) (list (point-min) (point-max))))
              (s (car span)) (e (cadr span))
              (text (buffer-substring s e))
              (trail (ends-with? text "\n"))
@@ -350,16 +358,18 @@
         (replace-region s e new)
         (set-region s (+ s (utf8-length new)))))))
 (define (indent-rigidly)
-  (let* ((span (extras--line-span (point) (point))) (s (car span)) (e (cadr span))
-         (n (prefix-count)))
-    (set! *indent-rigidly-span* (list s (max 1 (extras--count-lines (buffer-substring s e)))))
-    (if (> n 0)
-        ;; With a count (C-u 8 C-x TAB) shift by it at once, no key loop.
-        (begin (indent-rigidly-by n) (set! *indent-rigidly-span* #f))
-        (begin
-          (set-region s e)
-          (read-key-start "Indent rigidly: ←/→ by 1, S-←/S-→ by 4, any other key to stop"
-                          'indent-rigidly-key)))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((span (extras--line-span (point) (point))) (s (car span)) (e (cadr span))
+             (n (prefix-count)))
+        (set! *indent-rigidly-span* (list s (max 1 (extras--count-lines (buffer-substring s e)))))
+        (if (> n 0)
+            ;; With a count (C-u 8 C-x TAB) shift by it at once, no key loop.
+            (begin (indent-rigidly-by n) (set! *indent-rigidly-span* #f))
+            (begin
+              (set-region s e)
+              (read-key-start "Indent rigidly: ←/→ by 1, S-←/S-→ by 4, any other key to stop"
+                              'indent-rigidly-key))))))
 (define (indent-rigidly-key key)
   (cond ((equal? key "left") (indent-rigidly-by -1))
         ((equal? key "right") (indent-rigidly-by 1))
@@ -430,7 +440,7 @@
 ;; The word-ish text right before point.
 (define (dabbrev--prefix)
   (let* ((p (point))
-         (back (buffer-substring (max 0 (- p 256)) p)))
+         (back (buffer-substring (max (point-min) (- p 256)) p)))
     (let loop ((cs (reverse (string->list back))) (acc '()))
       (if (and (pair? cs) (extras--word-char? (car cs)))
           (loop (cdr cs) (cons (car cs) acc))
@@ -439,7 +449,7 @@
 (define (dabbrev--candidates prefix p)
   (let* ((re (string-append "\\b" (regexp-quote prefix) "\\w+"))
          (strings (lambda (recs) (map caddr (filter pair? recs))))
-         (before (let ((r (buffer-search-all re 0 p))) (if (list? r) (reverse (strings r)) '())))
+         (before (let ((r (buffer-search-all re (point-min) p))) (if (list? r) (reverse (strings r)) '())))
          (after (let ((r (buffer-search-all re p (point-max)))) (if (list? r) (strings r) '())))
          (others (apply append
                         (map (lambda (b)
@@ -467,29 +477,31 @@
               (equal? (buffer-substring start end) (list-ref cands i))))))
 
 (define (dabbrev-expand)
-  (if (dabbrev--continuing?)
-      (let* ((st *dabbrev-state*) (start (car st)) (prefix (cadr st))
-             (cands (caddr st)) (i (+ 1 (list-ref st 3))) (end (list-ref st 4)))
-        (if (>= i (length cands))
-            (begin
-              (dabbrev--insert start end prefix)
-              (set! *dabbrev-state* #f)
-              (message "No further dynamic expansions"))
-            (let ((w (list-ref cands i)))
-              (dabbrev--insert start end w)
-              (set! *dabbrev-state*
-                    (list start prefix cands i (+ start (utf8-length w)) (current-buffer))))))
-      (let* ((prefix (dabbrev--prefix)) (p (point)) (start (- p (utf8-length prefix))))
-        (if (equal? prefix "")
-            (message "No dynamic expansion here")
-            (let ((cands (dabbrev--candidates prefix p)))
-              (if (null? cands)
-                  (begin (set! *dabbrev-state* #f)
-                         (message (string-append "No dynamic expansion for \"" prefix "\"")))
-                  (let ((w (car cands)))
-                    (dabbrev--insert start p w)
-                    (set! *dabbrev-state*
-                          (list start prefix cands 0 (+ start (utf8-length w)) (current-buffer))))))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (if (dabbrev--continuing?)
+          (let* ((st *dabbrev-state*) (start (car st)) (prefix (cadr st))
+                 (cands (caddr st)) (i (+ 1 (list-ref st 3))) (end (list-ref st 4)))
+            (if (>= i (length cands))
+                (begin
+                  (dabbrev--insert start end prefix)
+                  (set! *dabbrev-state* #f)
+                  (message "No further dynamic expansions"))
+                (let ((w (list-ref cands i)))
+                  (dabbrev--insert start end w)
+                  (set! *dabbrev-state*
+                        (list start prefix cands i (+ start (utf8-length w)) (current-buffer))))))
+          (let* ((prefix (dabbrev--prefix)) (p (point)) (start (- p (utf8-length prefix))))
+            (if (equal? prefix "")
+                (message "No dynamic expansion here")
+                (let ((cands (dabbrev--candidates prefix p)))
+                  (if (null? cands)
+                      (begin (set! *dabbrev-state* #f)
+                             (message (string-append "No dynamic expansion for \"" prefix "\"")))
+                      (let ((w (car cands)))
+                        (dabbrev--insert start p w)
+                        (set! *dabbrev-state*
+                              (list start prefix cands 0 (+ start (utf8-length w)) (current-buffer)))))))))))
 
 ;; --- insert-char (C-x 8 RET) -------------------------------------------------------
 ;; Type a hex code point (`1F600`, `U+00E9`) or pick from a table of common
@@ -559,9 +571,11 @@
         (message (string-append "Not a character: " choice)))))
 
 (define (insert-char)
-  (helm (list (list "Insert character (name or hex code point)"
-                    (list 'raw "insert-char-candidates")
-                    'insert-char-by-name))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (helm (list (list "Insert character (name or hex code point)"
+                        (list 'raw "insert-char-candidates")
+                        'insert-char-by-name)))))
 
 ;; --- keys and M-x --------------------------------------------------------------------
 (define-key "fundamental" "ctrl-alt-f" 'forward-sexp)

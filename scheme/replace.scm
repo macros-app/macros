@@ -405,18 +405,21 @@
 ;; Capture the scope (region, else point..end) now — before the minibuffer
 ;; opens — then read FROM.
 (define (qr-read kind)
-  (set! *qr-kind* kind)
-  (if (region-active?)
-      (begin (set! *qr-beg* (region-beginning)) (set! *qr-end* (region-end)))
-      (begin (set! *qr-beg* (point)) (set! *qr-end* (point-max))))
-  (set! *qr-exit-visual?* (and (region-active?) (evil-enabled?) (not (helix-enabled?))))
-  (read-string (string-append (qr-kind-label kind)
-                              (if *qr-defaults*
-                                  (string-append " (default " (car *qr-defaults*)
-                                                 " -> " (cdr *qr-defaults*) ")")
-                                  "")
-                              ": ")
-               'qr-read-from))
+  (if (and (not (member kind '(project project-regexp))) (buffer-read-only?))
+      (message "Buffer is read-only")
+      (begin
+        (set! *qr-kind* kind)
+        (if (region-active?)
+            (begin (set! *qr-beg* (region-beginning)) (set! *qr-end* (region-end)))
+            (begin (set! *qr-beg* (point)) (set! *qr-end* (point-max))))
+        (set! *qr-exit-visual?* (and (region-active?) (evil-enabled?) (not (helix-enabled?))))
+        (read-string (string-append (qr-kind-label kind)
+                                    (if *qr-defaults*
+                                        (string-append " (default " (car *qr-defaults*)
+                                                       " -> " (cdr *qr-defaults*) ")")
+                                        "")
+                                    ": ")
+                     'qr-read-from))))
 
 (define (qr-read-from s)
   (cond ((and (equal? s "") *qr-defaults*)

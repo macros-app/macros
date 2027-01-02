@@ -70,7 +70,9 @@
 
 ;; Prefix (C-x) commands
 (define-key "fundamental" "ctrl-x ctrl-x" 'exchange-point-and-mark)
+(define-key "fundamental" "ctrl-x h" 'mark-whole-buffer)
 (define-key "fundamental" "ctrl-x ctrl-h" 'mark-whole-buffer)
+(define-key "fundamental" "ctrl-x u" 'undo)
 (define-key "fundamental" "ctrl-x ctrl-u" 'undo)
 (define-key "fundamental" "ctrl-x ctrl-f" 'find-file)
 (define-key "fundamental" "ctrl-x b" 'switch-buffer)
