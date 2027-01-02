@@ -58,44 +58,55 @@
 
 ;; C-x r s — copy the region into a register; with C-u, delete it too.
 (define-command (copy-to-register)
-  (reg--prompt "Copy to register: " 'copy-to-register-finish))
+  (if (and (current-prefix-arg) (buffer-read-only?))
+      (message "Buffer is read-only")
+      (reg--prompt "Copy to register: " 'copy-to-register-finish)))
 (define (copy-to-register-finish r)
   (let ((rg *reg-region*))
-    (if (not rg)
-        (reg--need-region)
+    (cond
+      ((and *reg-arg* (buffer-read-only?)) (message "Buffer is read-only"))
+      ((not rg) (reg--need-region))
+      (else
         (let ((s (car rg)) (e (cadr rg)))
           (set-register r (cons "text" (buffer-substring s e)))
           (if *reg-arg* (delete-region s e) (deactivate-mark))
-          (message (string-append "Copied to register " r))))))
+          (message (string-append "Copied to register " r)))))))
 
 ;; C-x r i — insert a register's text, number or rectangle at point. Point is
 ;; left before the inserted text (after it with C-u), as in Emacs.
 (define-command (insert-register)
-  (reg--prompt "Insert register: " 'insert-register-finish))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (reg--prompt "Insert register: " 'insert-register-finish)))
 (define (insert-register-finish r)
-  (let ((v (get-register r)) (p (point)))
-    (cond ((not v) (message (string-append "Register " r " is empty")))
-          ((equal? (reg--kind v) "rectangle") (insert-rectangle (cdr v)))
-          ((member (reg--kind v) '("text" "number"))
-           (let ((text (if (equal? (reg--kind v) "number") (number->string (cdr v)) (cdr v))))
-             (insert-at p text)
-             (goto-char (if *reg-arg* (+ p (utf8-length text)) p))))
-          (else (message (string-append "Register " r " does not contain text"))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((v (get-register r)) (p (point)))
+        (cond ((not v) (message (string-append "Register " r " is empty")))
+              ((equal? (reg--kind v) "rectangle") (insert-rectangle (cdr v)))
+              ((member (reg--kind v) '("text" "number"))
+               (let ((text (if (equal? (reg--kind v) "number") (number->string (cdr v)) (cdr v))))
+                 (insert-at p text)
+                 (goto-char (if *reg-arg* (+ p (utf8-length text)) p))))
+              (else (message (string-append "Register " r " does not contain text")))))))
 
 ;; C-x r r — copy the region-rectangle into a register; with C-u, delete it.
 (define-command (copy-rectangle-to-register)
-  (let ((b (rectangle-bounds)))
-    (set! *reg-rect* b)
-    (reg--prompt "Copy rectangle to register: " 'copy-rectangle-to-register-finish)))
+  (if (and (current-prefix-arg) (buffer-read-only?))
+      (message "Buffer is read-only")
+      (let ((b (rectangle-bounds)))
+        (set! *reg-rect* b)
+        (reg--prompt "Copy rectangle to register: " 'copy-rectangle-to-register-finish))))
 (define *reg-rect* #f)
 (define (copy-rectangle-to-register-finish r)
   (let ((b *reg-rect*))
-    (if (not b)
-        (reg--need-region)
-        (begin
-          (set-register r (cons "rectangle" (apply rectangle-extract b)))
-          (if *reg-arg* (apply delete-rectangle-bounds b) (deactivate-mark))
-          (message (string-append "Copied rectangle to register " r))))))
+    (cond
+      ((and *reg-arg* (buffer-read-only?)) (message "Buffer is read-only"))
+      ((not b) (reg--need-region))
+      (else
+        (set-register r (cons "rectangle" (apply rectangle-extract b)))
+        (if *reg-arg* (apply delete-rectangle-bounds b) (deactivate-mark))
+        (message (string-append "Copied rectangle to register " r))))))
 
 ;; Delete the rectangle (top bottom left right), for C-u C-x r r.
 (define (delete-rectangle-bounds top bottom left right)

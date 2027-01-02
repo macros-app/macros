@@ -35,18 +35,20 @@
 
 ;; Expand the snippet keyed by the word before point, if any.
 (define (yas-expand)
-  (let ((wb (yas--word-before)))
-    (if (not wb)
-        (message "No snippet key at point")
-        (let ((tmpl (alist-ref *yas-snippets* (cdr wb))))
-          (if (not tmpl)
-              (message (string-append "No snippet: " (cdr wb)))
-              (begin
-                ;; Delete the key, then expand at its start. Both are queued and
-                ;; applied in order, so snippet-expand inserts at the right spot.
-                (delete-region (car wb) (point))
-                (goto-char (car wb))
-                (snippet-expand tmpl)))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((wb (yas--word-before)))
+        (if (not wb)
+            (message "No snippet key at point")
+            (let ((tmpl (alist-ref *yas-snippets* (cdr wb))))
+              (if (not tmpl)
+                  (message (string-append "No snippet: " (cdr wb)))
+                  (begin
+                    ;; Delete the key, then expand at its start. Both are queued and
+                    ;; applied in order, so snippet-expand inserts at the right spot.
+                    (delete-region (car wb) (point))
+                    (goto-char (car wb))
+                    (snippet-expand tmpl))))))))
 
 ;; --- a few generic starter snippets ----------------------------------------
 (yas-define-snippet "fn"    "fn ${1:name}(${2:args}) {\n    $0\n}")
