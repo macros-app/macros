@@ -329,7 +329,7 @@ fn evil_ex_wq_writes_the_bytes_synchronously(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_kill_prompt_takes_typed_answers(cx: &mut TestAppContext) {
+fn the_kill_prompt_takes_confirmation_shortcuts(cx: &mut TestAppContext) {
     let (ed, _f) = setup(cx, "k.bin", ELF, "emacs");
     keys(&ed, cx, "f f");
     keys(&ed, cx, "ctrl-x k");
@@ -350,10 +350,11 @@ fn the_kill_prompt_takes_typed_answers(cx: &mut TestAppContext) {
             e.minibuffer.as_ref().map(|m| &m.purpose),
             Some(MinibufferPurpose::Confirm(_))
         ));
+        assert!(e.close_confirm_sheet_view().is_some());
     });
-    type_into_minibuffer(&ed, cx, "yes");
-    assert_eq!(minibuffer_input(&ed, cx).as_deref(), Some("yes"));
-    ed.update(cx, |e, cx| e.mb_submit(cx));
+    // `d` is also a hex digit, so this verifies the confirmation sheet wins over
+    // `key_hex` and immediately discards & kills the modified buffer.
+    keys(&ed, cx, "d");
     settle(&ed, cx);
     ed.read_with(cx, |e, _| {
         assert!(e.minibuffer.is_none());
