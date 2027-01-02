@@ -80,13 +80,13 @@ pub(crate) fn caption_buttons(window: &Window, fg: gpui::Hsla, active: bool) -> 
         ))
 }
 
-/// Height of the custom title bar strip: 42px on Windows (matching modern
-/// Windows 11 tabbed title bars and proportional caption buttons), 46px on
+/// Height of the custom title bar strip: 38px on Windows (matching compact
+/// Windows 11 tabbed title bars and proportional caption buttons), 40px on
 /// macOS and Linux (room for centered traffic lights and pill tabs).
 pub(super) const TITLE_BAR_HEIGHT: gpui::Pixels = px(if cfg!(target_os = "windows") {
-    42.
+    38.
 } else {
-    46.
+    40.
 });
 
 /// Room on the title bar's left for the macOS traffic lights; a plain margin

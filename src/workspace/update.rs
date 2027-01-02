@@ -496,7 +496,7 @@ impl Workspace {
             .flex_row()
             .items_center()
             .gap(px(4.))
-            .h(px(28.))
+            .h(px(26.))
             .pl(px(9.))
             .pr(px(6.))
             .bg(pill_fill)

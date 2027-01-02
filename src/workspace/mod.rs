@@ -717,7 +717,7 @@ impl Render for Workspace {
                     div()
                         .flex_none()
                         .w(px(1.))
-                        .h(px(18.))
+                        .h(px(16.))
                         .bg(colors.dim.opacity(0.28)),
                 );
                 row = row.child(self.render_titlebar_buffer_tabs(&titlebar_tabs, colors, cx));
