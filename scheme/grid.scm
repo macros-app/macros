@@ -7,21 +7,23 @@
 ;; hides) with (f value), as one edit / one undo step. Reads synchronously,
 ;; so it needs a grid under grid-cell's size limit.
 (define (grid-map-cells f)
-  (let* ((sel (grid-selection))
-         (dims (grid-dimensions))
-         (r0 (list-ref sel 0))
-         (c0 (list-ref sel 1))
-         (r1 (min (list-ref sel 2) (- (car dims) 1)))
-         (c1 (min (list-ref sel 3) (- (cadr dims) 1))))
-    (define (row-cells r c acc)
-      (if (< c c0)
-          acc
-          (row-cells r (- c 1) (cons (list r c (f (grid-cell r c))) acc))))
-    (define (rows r acc)
-      (cond ((< r r0) acc)
-            ((grid-row-visible? r) (rows (- r 1) (row-cells r c1 acc)))
-            (else (rows (- r 1) acc))))
-    (grid-set-cells (rows r1 '()))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((sel (grid-selection))
+             (dims (grid-dimensions))
+             (r0 (list-ref sel 0))
+             (c0 (list-ref sel 1))
+             (r1 (min (list-ref sel 2) (- (car dims) 1)))
+             (c1 (min (list-ref sel 3) (- (cadr dims) 1))))
+        (define (row-cells r c acc)
+          (if (< c c0)
+              acc
+              (row-cells r (- c 1) (cons (list r c (f (grid-cell r c))) acc))))
+        (define (rows r acc)
+          (cond ((< r r0) acc)
+                ((grid-row-visible? r) (rows (- r 1) (row-cells r c1 acc)))
+                (else (rows (- r 1) acc))))
+        (grid-set-cells (rows r1 '())))))
 
 ;; Strip leading/trailing whitespace from the selected cells.
 (define-command (grid-trim-cells)
@@ -105,13 +107,15 @@
   (grid-replace--in-range from to mode (grid-replace--range scope)))
 
 (define (grid-replace--in-range from to mode range)
-  (let ((hits (grid-replace-matches from to mode range)))
-    (cond ((string? hits) (message hits) 0)
-          (else
-           (when (not (null? hits))
-             (grid-set-cells (map (lambda (h) (list (car h) (cadr h) (list-ref h 3))) hits)))
-           (message (string-append "Replaced " (grid-replace--plural (length hits))))
-           (length hits)))))
+  (if (buffer-read-only?)
+      (begin (message "Buffer is read-only") 0)
+      (let ((hits (grid-replace-matches from to mode range)))
+        (cond ((string? hits) (message hits) 0)
+              (else
+               (when (not (null? hits))
+                 (grid-set-cells (map (lambda (h) (list (car h) (cadr h) (list-ref h 3))) hits)))
+               (message (string-append "Replaced " (grid-replace--plural (length hits))))
+               (length hits))))))
 
 ;; The query session.
 (define *grid-qr-hits* (list->vector '()))   ; ((row col old new) …)
@@ -125,18 +129,20 @@
 
 ;; Start asking about each changed cell of `range`; `label` heads the prompt.
 (define (grid-qr-start from to mode range label)
-  (let ((hits (grid-replace-matches from to mode range)))
-    (cond ((string? hits) (message hits))
-          ((null? hits) (message (string-append "No matches for \"" from "\"")))
-          (else
-           (set! *grid-qr-hits* (list->vector hits))
-           (set! *grid-qr-n* (length hits))
-           (set! *grid-qr-idx* 0)
-           (set! *grid-qr-count* 0)
-           (set! *grid-qr-label* label)
-           (set! *grid-qr-active?* #t)
-           (undo-amalgamate-begin)
-           (grid-qr-show "")))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((hits (grid-replace-matches from to mode range)))
+        (cond ((string? hits) (message hits))
+              ((null? hits) (message (string-append "No matches for \"" from "\"")))
+              (else
+               (set! *grid-qr-hits* (list->vector hits))
+               (set! *grid-qr-n* (length hits))
+               (set! *grid-qr-idx* 0)
+               (set! *grid-qr-count* 0)
+               (set! *grid-qr-label* label)
+               (set! *grid-qr-active?* #t)
+               (undo-amalgamate-begin)
+               (grid-qr-show ""))))))
 
 (define (grid-qr-clip s)
   (if (> (string-length s) 40) (string-append (substring s 0 40) "…") s))

@@ -418,3 +418,63 @@ fn colon_opens_ex_and_ex_commands_understand_the_grid(cx: &mut TestAppContext) {
     }
     assert!(std::fs::read_to_string(&path).unwrap().contains("Q"));
 }
+
+#[gpui::test]
+fn grid_read_only_mode_blocks_mutations_and_survives_view_toggle(cx: &mut TestAppContext) {
+    let (ed, _path) = setup(cx, CSV, false);
+    assert_eq!(cell(&ed, cx, 1, 0), "apple");
+
+    // Enable read-only mode on the grid buffer.
+    scheme(&ed, cx, "(read-only-mode)");
+    ed.read_with(cx, |e, _| assert!(e.active.read_only));
+
+    // Navigation still works.
+    keys(&ed, cx, "down");
+    assert_eq!(cursor(&ed, cx), (1, 0));
+
+    // GridCmd edits (Clear, DeleteRow, EditStart) are refused.
+    for cmd in [
+        sheets::grid::cmd::GridCmd::Clear,
+        sheets::grid::cmd::GridCmd::DeleteRow,
+        sheets::grid::cmd::GridCmd::EditStart,
+    ] {
+        ed.update(cx, |e, cx| e.grid_command(cmd, cx));
+        ed.read_with(cx, |e, _| {
+            assert_eq!(e.status.as_ref(), "Buffer is read-only");
+            assert!(e.active.grid.as_ref().unwrap().view.edit.is_none());
+        });
+    }
+
+    // Typing over a cell is refused.
+    ed.update(cx, |e, cx| {
+        assert!(e.grid_type_text("Z", cx));
+    });
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.status.as_ref(), "Buffer is read-only");
+        assert!(e.active.grid.as_ref().unwrap().view.edit.is_none());
+    });
+
+    // Scheme GridOp mutations (grid-set-cell, grid-insert-rows, grid-replace-all) are refused.
+    scheme(&ed, cx, r#"(grid-set-cell 1 0 "MUTATED")"#);
+    scheme(&ed, cx, "(grid-insert-rows 1 1)");
+    scheme(
+        &ed,
+        cx,
+        r#"(grid-replace-all "apple" "PEAR" 'literal 'sheet)"#,
+    );
+    assert_eq!(cell(&ed, cx, 1, 0), "apple");
+
+    // Toggling between grid and raw text view preserves read_only.
+    ed.update(cx, |e, cx| e.grid_view_as_text(cx));
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert!(e.active.grid.is_none());
+        assert!(e.active.read_only);
+    });
+    ed.update(cx, |e, cx| e.grid_mode_from_text(cx));
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert!(e.active.grid.is_some());
+        assert!(e.active.read_only);
+    });
+}

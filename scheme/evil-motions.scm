@@ -16,8 +16,14 @@
   (evil-insert-state))
 (define (evil-append-line) (move-end-of-line) (evil-insert-state))
 (define (evil-insert-line) (evil-first-non-blank) (evil-insert-state)) ; I — first non-blank
-(define (evil-open-below)  (move-end-of-line) (newline) (evil-insert-state))
-(define (evil-open-above)  (move-beginning-of-line) (open-line) (evil-insert-state))
+(define (evil-open-below)
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (begin (move-end-of-line) (newline) (evil-insert-state))))
+(define (evil-open-above)
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (begin (move-beginning-of-line) (open-line) (evil-insert-state))))
 ;; The typed count for a count-aware command (see `set-count-aware!` below),
 ;; at least 1. `(prefix-count)` itself is 0 when no count was typed.
 (define (evil-count) (max 1 (prefix-count)))
@@ -48,10 +54,15 @@
 ;; the lines goes instead, so no phantom empty line is left behind; the
 ;; register still gets plain "line" text and linewise paste adds the break.
 (define (evil-delete-line)
-  (let ((r (evil-lines-range (evil-count))))
-    (evil-delete-lines (car r) (cadr r))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((r (evil-lines-range (evil-count))))
+        (evil-delete-lines (car r) (cadr r)))))
 ;; Visual-mode delete/yank are character-wise (the selection's exact range).
-(define (evil-visual-delete) (kill-region) (evil-set-charwise) (evil-normal-state))
+(define (evil-visual-delete)
+  (if (buffer-read-only?)
+      (begin (message "Buffer is read-only") (evil-normal-state))
+      (begin (kill-region) (evil-set-charwise) (evil-normal-state))))
 (define (evil-visual-yank)
   ;; Vim parks the cursor at the START of the yanked text, not at the end where
   ;; the motion left it — `goto-char` before leaving visual state (the region is
@@ -71,10 +82,13 @@
          (not (equal? (buffer-substring (- re 1) re) "\n"))
          rb)))
 (define (evil-visual-line-delete)
-  (let ((eof (evil-visual-line-eof-start)))
-    (kill-region) (evil-set-linewise)
-    (when eof (delete-region (- eof 1) eof)))
-  (evil-normal-state))
+  (if (buffer-read-only?)
+      (begin (message "Buffer is read-only") (evil-normal-state))
+      (begin
+        (let ((eof (evil-visual-line-eof-start)))
+          (kill-region) (evil-set-linewise)
+          (when eof (delete-region (- eof 1) eof)))
+        (evil-normal-state))))
 (define (evil-visual-line-yank)
   (let ((rb (region-beginning)))
     (kill-ring-save) (evil-set-linewise)

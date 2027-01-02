@@ -176,6 +176,15 @@ impl Editor {
     /// Apply a [`GridOp`] from the Scheme API to the active grid.
     pub(in crate::editor) fn grid_op(&mut self, op: GridOp, cx: &mut Context<Self>) {
         use GridOp::*;
+        if self.active.read_only
+            && matches!(
+                op,
+                AddSheet(_) | RenameSheet { .. } | DeleteSheet(_) | MoveSheet(_) | NumberFormat(_)
+            )
+        {
+            self.echo("Buffer is read-only", cx);
+            return;
+        }
         let op = match op {
             OpenSheet(name) => return self.grid_open_sheet(&name, cx),
             AddSheet(name) => return self.grid_add_sheet(&name, cx),
@@ -199,6 +208,10 @@ impl Editor {
                 | Sort { .. }
                 | RemoveDuplicates(_)
         );
+        if self.active.read_only && (data || matches!(op, CellFormat { .. } | ClearCellFormats)) {
+            self.echo("Buffer is read-only", cx);
+            return;
+        }
         if data && g.loading.is_some() {
             self.echo(
                 "grid: still loading — editing is available once it finishes",
@@ -701,6 +714,12 @@ impl Editor {
             g.view.cursors.clear();
         }
         let opens_editor = matches!(cmd, EditStart | EditEnd | EditReplace | EditPopup);
+        if self.active.read_only
+            && (cmd.edits() || opens_editor || matches!(cmd, CompleteCell | Undo | Redo | Repeat))
+        {
+            self.echo("Buffer is read-only", cx);
+            return;
+        }
         if g.loading.is_some() && (cmd.edits() || opens_editor) {
             self.echo("Still loading — editing is available once it finishes", cx);
             return;

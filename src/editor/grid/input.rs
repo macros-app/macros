@@ -22,6 +22,13 @@ impl Editor {
         dc: isize,
         cx: &mut Context<Self>,
     ) {
+        if self.active.read_only {
+            if let Some(g) = self.active.grid.as_deref_mut() {
+                g.view.edit = None;
+            }
+            self.echo("Buffer is read-only", cx);
+            return;
+        }
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };
@@ -100,6 +107,10 @@ impl Editor {
 
     /// Spreadsheet-style typing over a cell: replace its contents with `text`.
     fn grid_begin_typing(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.active.read_only {
+            self.echo("Buffer is read-only", cx);
+            return;
+        }
         let Some(g) = self.active.grid.as_deref_mut() else {
             return;
         };

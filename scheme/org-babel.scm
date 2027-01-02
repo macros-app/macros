@@ -33,21 +33,23 @@
 
 ;; C-c C-c on an inline `src_lang{code}` runs it and appends {{{results(…)}}}.
 (define-command (org-babel-execute-inline)
-  (let* ((L (buffer-line)) (line (org--line-text L))
-         (m (string-match "src_([A-Za-z0-9]+)(\\[[^]]*\\])?\\{([^}]*)\\}" line)))
-    (if (< m 0) (message "No inline src at point")
-        (let* ((c (regexp-captures "src_([A-Za-z0-9]+)(\\[[^]]*\\])?\\{([^}]*)\\}" line))
-               (whole (car c))
-               (res (org--run-src (nth c 1) (nth c 3)))
-               (out (trim-end (if (string? res) res (join-lines (map car res)))))
-               (pos (+ (org--line-start L) m (utf8-length whole)))
-               ;; A previous run's result right after the call is replaced, not
-               ;; stacked (Org rewrites its {{{results(…)}}} macro in place).
-               (prev (regexp-captures "^[ \t]*\\{\\{\\{results\\(.*?\\)\\}\\}\\}"
-                                      (byte-drop line (+ m (utf8-length whole)))))
-               (old-end (+ pos (if (null? prev) 0 (utf8-length (car prev))))))
-          (replace-region pos old-end (string-append " {{{results(" out ")}}}"))
-          (message "Inline src executed")))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((L (buffer-line)) (line (org--line-text L))
+             (m (string-match "src_([A-Za-z0-9]+)(\\[[^]]*\\])?\\{([^}]*)\\}" line)))
+        (if (< m 0) (message "No inline src at point")
+            (let* ((c (regexp-captures "src_([A-Za-z0-9]+)(\\[[^]]*\\])?\\{([^}]*)\\}" line))
+                   (whole (car c))
+                   (res (org--run-src (nth c 1) (nth c 3)))
+                   (out (trim-end (if (string? res) res (join-lines (map car res)))))
+                   (pos (+ (org--line-start L) m (utf8-length whole)))
+                   ;; A previous run's result right after the call is replaced, not
+                   ;; stacked (Org rewrites its {{{results(…)}}} macro in place).
+                   (prev (regexp-captures "^[ \t]*\\{\\{\\{results\\(.*?\\)\\}\\}\\}"
+                                          (byte-drop line (+ m (utf8-length whole)))))
+                   (old-end (+ pos (if (null? prev) 0 (utf8-length (car prev))))))
+              (replace-region pos old-end (string-append " {{{results(" out ")}}}"))
+              (message "Inline src executed"))))))
 
 
 ;; ===========================================================================
@@ -131,14 +133,16 @@
 
 ;; C-c C-c inside a src block — run it, write a #+RESULTS block after it.
 (define-command (org-babel-execute)
-  (let ((L0 (buffer-line))
-        (b (org--src-block-bounds (buffer-line))))
-    (if (not b)
-        (message "Not in a src block")
-        (let* ((el (nth b 1)) (lang (nth b 2))
-               (lines (org--lines))
-               (body (org--expand-noweb (join-lines (org--slice lines (+ (nth b 0) 1) (- el 1))))))
-          (org--write-results el (org--run-src lang body))
-          (goto-line L0)
-          (org--fontify-schedule)
-          (message "Block executed")))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((L0 (buffer-line))
+            (b (org--src-block-bounds (buffer-line))))
+        (if (not b)
+            (message "Not in a src block")
+            (let* ((el (nth b 1)) (lang (nth b 2))
+                   (lines (org--lines))
+                   (body (org--expand-noweb (join-lines (org--slice lines (+ (nth b 0) 1) (- el 1))))))
+              (org--write-results el (org--run-src lang body))
+              (goto-line L0)
+              (org--fontify-schedule)
+              (message "Block executed"))))))
