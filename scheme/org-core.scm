@@ -1170,10 +1170,14 @@
           (map (lambda (p) (string-append ":" (car p) ": " (cdr p))) props)
           (list ":END:")))
 
-;; Line after which a new drawer is inserted: the heading, or its planning line.
+;; Line after which a new drawer is inserted: the heading, or the last
+;; consecutive planning line (`SCHEDULED:` / `DEADLINE:` / `CLOSED:`) below it.
 (define (org--planning-end H)
-  (let ((lines (org--lines)))
-    (if (and (< (+ H 1) (length lines)) (org--planning-line? (nth lines (+ H 1)))) (+ H 1) H)))
+  (let* ((lines (org--lines)) (n (length lines)))
+    (let loop ((i (+ H 1)) (last H))
+      (if (and (< i n) (org--planning-line? (nth lines i)))
+          (loop (+ i 1) i)
+          last))))
 
 (define (org--insert-lines-after idx new-lines)
   (let ((pos (+ (org--line-start idx) (utf8-length (org--line-text idx)))))
@@ -1248,13 +1252,18 @@
                      (lambda (input) (org--plan-apply H kind input))))))
 (define (org--plan-apply H kind input)
   (let* ((stamp (string-append "<" (org--days->date-str (org--read-date input (org--today-days))) ">"))
-         (pidx (org--planning-line-index H))
-         (old (if pidx (org--line-text pidx) ""))
+         (pend (org--planning-end H))
+         (has-plan (> pend H))
+         (old (if has-plan
+                  (string-join (org--slice (org--lines) (+ H 1) pend) " ")
+                  ""))
          (sched (if (equal? kind "SCHEDULED") stamp (org--planning-get old "SCHEDULED")))
          (dead (if (equal? kind "DEADLINE") stamp (org--planning-get old "DEADLINE")))
          (closed (org--planning-get old "CLOSED"))
          (newline (string-append "  " (org--render-planning sched dead closed))))
-    (if pidx (org--replace-line pidx newline) (org--insert-lines-after H (list newline)))
+    (if has-plan
+        (org--replace-line-range (+ H 1) pend (list newline))
+        (org--insert-lines-after H (list newline)))
     (message (string-append kind " set"))))
 
 ;; Insert an active/inactive timestamp at point.
@@ -1264,10 +1273,12 @@
   (insert (string-append "[" (org--days->date-str (org--today-days)) "]")))
 
 ;; --- repeaters --------------------------------------------------------------
-;; A planning line carries a repeater (+N / ++N / .+N with a unit)?
+;; Any planning line below H carries a repeater (+N / ++N / .+N with a unit)?
 (define (org--has-repeater? H)
-  (let ((p (org--planning-line-index H)))
-    (and p (>= (string-match "(\\.\\+|\\+\\+|\\+)[0-9]+[dwmy]" (org--line-text p)) 0))))
+  (let ((pend (org--planning-end H)))
+    (and (> pend H)
+         (any? (lambda (l) (>= (string-match "(\\.\\+|\\+\\+|\\+)[0-9]+[dwmy]" l) 0))
+               (org--slice (org--lines) (+ H 1) pend)))))
 
 ;; Shift one timestamp string forward per its repeater, preserving brackets and
 ;; the repeater cookie. `+N`/`++N` advance from the stamp's date (`++` until past
@@ -1306,8 +1317,11 @@
             (loop after (string-append acc before (org--shift-stamp whole))))))))
 
 (define (org--repeat-task H)
-  (let* ((p (org--planning-line-index H)) (line (org--line-text p)))
-    (org--replace-line p (org--shift-planning line))
+  (let ((pend (org--planning-end H)))
+    (when (> pend H)
+      (org--replace-line-range
+       (+ H 1) pend
+       (map org--shift-planning (org--slice (org--lines) (+ H 1) pend))))
     (org--apply-keyword H (if (null? *org-todo-keywords*) "" (car *org-todo-keywords*)))
     (message "Repeating task shifted to next occurrence")))
 

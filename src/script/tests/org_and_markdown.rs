@@ -1763,4 +1763,69 @@ mod scheme_audit_fixes {
             EditorCommand::ReplaceRegion { text, .. } if text == "2) [ ] second"
         )));
     }
+
+    #[test]
+    fn org_multiline_planning_block_preserves_drawer_placement_and_repeaters() {
+        let doc = "\
+* TODO Task
+DEADLINE: <2025-01-31 Fri>
+SCHEDULED: <2025-01-20 Mon +1w>
+Body text.
+";
+        let e = engine_at("plan.org", "/tmp/plan.org", doc, 0, 0);
+        // Planning block spans lines 1..=2, so org--planning-end returns 2.
+        assert_eq!(v(&e, "(org--planning-end 0)"), "2");
+        // Repeater on the 2nd planning line is detected and shifted.
+        assert_eq!(v(&e, "(org--has-repeater? 0)"), "#t");
+
+        // org-clock-in inserts :LOGBOOK: AFTER line 2 (SCHEDULED), not between DEADLINE and SCHEDULED.
+        let sched_end = doc.find("\nBody").unwrap();
+        let clk_cmds = e.eval("(org-clock-in)").unwrap().commands;
+        let inserted = clk_cmds
+            .iter()
+            .find_map(|c| match c {
+                EditorCommand::ReplaceRegion { start, text, .. } if text.contains(":LOGBOOK:") => {
+                    Some((*start, text.as_str()))
+                }
+                _ => None,
+            })
+            .expect("ReplaceRegion inserting :LOGBOOK:");
+        assert_eq!(
+            inserted.0, sched_end,
+            ":LOGBOOK: inserted before SCHEDULED: {inserted:?}"
+        );
+
+        // org-entry-put inserts :PROPERTIES: AFTER line 2 (SCHEDULED).
+        let prop_cmds = e
+            .eval(r#"(org-entry-put 0 "OWNER" "ada")"#)
+            .unwrap()
+            .commands;
+        let prop_ins = prop_cmds
+            .iter()
+            .find_map(|c| match c {
+                EditorCommand::ReplaceRegion { start, text, .. }
+                    if text.contains(":PROPERTIES:") =>
+                {
+                    Some((*start, text.as_str()))
+                }
+                _ => None,
+            })
+            .expect("ReplaceRegion inserting :PROPERTIES:");
+        assert_eq!(
+            prop_ins.0, sched_end,
+            ":PROPERTIES: inserted before SCHEDULED: {prop_ins:?}"
+        );
+
+        // org--repeat-task shifts the +1w repeater on the 2nd planning line (2025-01-20 -> 2025-01-27).
+        let rep_cmds = e.eval("(org--repeat-task 0)").unwrap().commands;
+        assert!(
+            rep_cmds.iter().any(|c| matches!(
+                c,
+                EditorCommand::ReplaceRegion { text, .. }
+                    if text.contains("DEADLINE: <2025-01-31 Fri>")
+                        && text.contains("SCHEDULED: <2025-01-27 Mon +1w>")
+            )),
+            "expected shifted 2nd planning line, got: {rep_cmds:?}"
+        );
+    }
 }
