@@ -305,12 +305,25 @@ impl Editor {
         self.active.prose.is_some()
     }
 
+    /// Whether `doc` is a special, grid, hex, or internal log buffer that must
+    /// not be converted into Prose / Writer mode.
+    fn is_prose_disallowed_doc(doc: &Document) -> bool {
+        doc.grid.is_some()
+            || doc.hex.is_some()
+            || doc.special.is_some()
+            || doc.modes.major() == "messages-mode"
+            || matches!(
+                doc.name.as_str(),
+                "*Messages*" | "*lsp-log*" | "*mcp-server*" | "*multiplexer-log*"
+            )
+    }
+
     /// Whether `doc` should show the Writer toggle icon in its pane title bar
     /// (mirrors [`Self::doc_supports_grid_toggle`]): always shown while in
     /// Writer mode, after toggling out (`prose_stash`), or for Markdown/prose
     /// buffers.
     pub(in crate::editor) fn doc_supports_prose_toggle(&self, doc: &Document) -> bool {
-        if doc.grid.is_some() || doc.hex.is_some() || doc.special.is_some() {
+        if Self::is_prose_disallowed_doc(doc) {
             return false;
         }
         if doc.prose.is_some() || doc.prose_stash.is_some() {
@@ -634,9 +647,6 @@ impl Editor {
             ProseCmd::NextHeading => self.prose_jump_heading(true, cx),
             ProseCmd::PrevHeading => self.prose_jump_heading(false, cx),
             ProseCmd::FontLarger => {
-                if let Some(p) = self.active.prose.as_deref_mut() {
-                    p.view.font_size = None;
-                }
                 self.apply_command(
                     EditorCommand::EmacsInput(crate::editor::EmacsInputCmd::TextScale(
                         crate::editor::emacs_input::ScaleStep::Increase,
@@ -645,9 +655,6 @@ impl Editor {
                 );
             }
             ProseCmd::FontSmaller => {
-                if let Some(p) = self.active.prose.as_deref_mut() {
-                    p.view.font_size = None;
-                }
                 self.apply_command(
                     EditorCommand::EmacsInput(crate::editor::EmacsInputCmd::TextScale(
                         crate::editor::emacs_input::ScaleStep::Decrease,
@@ -688,7 +695,8 @@ impl Editor {
 
     // --- Markdown formatting commands ---------------------------------------
 
-    /// Toggle heading `level` (`# `, `## `, `### `) on the current line.
+    /// Toggle heading `level` (`# `, `## `, `### `) on the current line,
+    /// handling indented ATX headings (`  # Title`) and bare headings (`#`).
     fn prose_toggle_heading(&mut self, level: usize, cx: &mut Context<Self>) {
         if self.active.read_only {
             return;
@@ -696,14 +704,9 @@ impl Editor {
         let point = self.point();
         let lr = self.active.buffer.line_range_at(point);
         let line = self.active.buffer.slice_to_string(lr.clone());
-        let hashes = line.bytes().take_while(|&b| b == b'#').count();
-        let existing_len =
-            if hashes > 0 && hashes <= 6 && line.as_bytes().get(hashes) == Some(&b' ') {
-                hashes + 1
-            } else {
-                0
-            };
-        let want = if hashes == level && existing_len > 0 {
+        let (existing_level, existing_len) = crate::prose::parse::parse_atx_heading(&line)
+            .map_or((0usize, 0usize), |(l, len)| (l as usize, len));
+        let want = if existing_level == level && existing_len > 0 {
             String::new()
         } else {
             format!("{} ", "#".repeat(level))
@@ -719,13 +722,36 @@ impl Editor {
         self.prose_note_activity();
     }
 
+    /// Active selection range for prose formatting commands, honoring Evil /
+    /// Helix inclusive Visual selections via [`Self::visual_region`].
+    fn prose_active_selection(&self) -> (Range<usize>, bool) {
+        if matches!(self.evil, EvilState::Visual | EvilState::VisualLine) {
+            (self.visual_region(), self.evil == EvilState::Visual)
+        } else {
+            (self.active.selected_range.clone(), false)
+        }
+    }
+
+    /// Restore an exclusive selection `range` after an inline formatting edit,
+    /// converting back to Evil's inclusive `selected_range` when `evil_visual`.
+    fn prose_restore_selection(&mut self, range: Range<usize>, evil_visual: bool) {
+        if evil_visual && range.start < range.end {
+            let end = self.active.buffer.prev_grapheme(range.end).max(range.start);
+            self.active.selected_range = range.start..end;
+        } else {
+            self.active.selected_range = range;
+        }
+        self.active.selection_reversed = false;
+    }
+
     /// Wrap or unwrap the selection with `delim`, or toggle/insert `delim` at
-    /// point cleanly (respecting bold+italic `*` vs `**` nesting).
+    /// point cleanly (respecting bold+italic `*` vs `**` nesting and `_`/`__`
+    /// underscore emphasis).
     fn prose_toggle_inline(&mut self, delim: &str, cx: &mut Context<Self>) {
         if self.active.read_only {
             return;
         }
-        let sel = self.active.selected_range.clone();
+        let (sel, evil_visual) = self.prose_active_selection();
         let dlen = delim.len();
         if sel.start < sel.end {
             let selected = self.active.buffer.slice_to_string(sel.clone());
@@ -734,8 +760,7 @@ impl Editor {
                 let inner = selected[dlen..selected.len() - dlen].to_string();
                 let ilen = inner.len();
                 self.edit(sel.clone(), &inner);
-                self.active.selected_range = sel.start..(sel.start + ilen);
-                self.active.selection_reversed = false;
+                self.prose_restore_selection(sel.start..(sel.start + ilen), evil_visual);
                 self.prose_note_activity();
                 cx.notify();
                 return;
@@ -751,8 +776,10 @@ impl Editor {
                     if delim_wraps_outside(&line, rel_s, rel_e, delim) {
                         let outer_range = (sel.start - dlen)..(sel.end + dlen);
                         self.edit(outer_range, &selected);
-                        self.active.selected_range = (sel.start - dlen)..(sel.end - dlen);
-                        self.active.selection_reversed = false;
+                        self.prose_restore_selection(
+                            (sel.start - dlen)..(sel.end - dlen),
+                            evil_visual,
+                        );
                         self.prose_note_activity();
                         cx.notify();
                         return;
@@ -762,8 +789,7 @@ impl Editor {
             // Wrap selection and keep inner text selected.
             let wrapped = format!("{delim}{selected}{delim}");
             self.edit(sel.clone(), &wrapped);
-            self.active.selected_range = (sel.start + dlen)..(sel.end + dlen);
-            self.active.selection_reversed = false;
+            self.prose_restore_selection((sel.start + dlen)..(sel.end + dlen), evil_visual);
             self.prose_note_activity();
             cx.notify();
         } else {
@@ -793,11 +819,10 @@ impl Editor {
                 if !span_matches_delim(sp.kind, delim) {
                     continue;
                 }
-                // Right before the closing delimiter (`**hello|**`): step
-                // cleanly past the closing delimiter to exit formatting.
+                // Right before the closing delimiter (`**hello|**` or `***hello|***`):
+                // step cleanly past the full closing delimiter to exit formatting.
                 if p == sp.content.end {
-                    let target = (p + dlen).min(sp.full.end);
-                    self.move_to(target, cx);
+                    self.move_to(sp.full.end, cx);
                     self.prose_note_activity();
                     return;
                 }
@@ -829,12 +854,15 @@ impl Editor {
         if self.active.read_only {
             return;
         }
-        let sel = self.active.selected_range.clone();
+        let (sel, _) = self.prose_active_selection();
         if sel.start < sel.end {
             let label = self.active.buffer.slice_to_string(sel.clone());
             let llen = label.len();
             let replacement = format!("[{label}]()");
             self.edit(sel.clone(), &replacement);
+            if matches!(self.evil, EvilState::Visual | EvilState::VisualLine) {
+                self.evil = EvilState::Normal;
+            }
             self.move_to(sel.start + llen + 3, cx);
         } else {
             let p = self.point();
@@ -850,12 +878,15 @@ impl Editor {
         if self.active.read_only {
             return;
         }
-        let sel = self.active.selected_range.clone();
+        let (sel, _) = self.prose_active_selection();
         if sel.start < sel.end {
             let alt = self.active.buffer.slice_to_string(sel.clone());
             let alen = alt.len();
             let replacement = format!("![{alt}]()");
             self.edit(sel.clone(), &replacement);
+            if matches!(self.evil, EvilState::Visual | EvilState::VisualLine) {
+                self.evil = EvilState::Normal;
+            }
             self.move_to(sel.start + alen + 4, cx);
             self.prose_note_activity();
             return;
@@ -1178,6 +1209,7 @@ impl Editor {
                 } else {
                     Some(sz.clamp(8.0, 48.0))
                 };
+                self.clear_active_text_scale();
             }
             ProseOp::SetColumnWidth(w) => {
                 p.view.column_width = w.clamp(420.0, 1200.0);
@@ -1218,6 +1250,17 @@ impl Editor {
                     self.echo(format!("Prose word goal: {goal} words"), cx);
                 }
             }
+            ProseOp::SetBookIndent(enabled) => {
+                p.view.book_indent = enabled;
+                self.echo(
+                    if enabled {
+                        "Book paragraph indents on"
+                    } else {
+                        "Book paragraph indents off"
+                    },
+                    cx,
+                );
+            }
             ProseOp::GotoHeading(index) => {
                 self.prose_sync_active();
                 let target = self
@@ -1241,9 +1284,11 @@ impl Editor {
 
     /// Turn the active text buffer into a Prose buffer (`M-x prose-mode`).
     pub(super) fn prose_enter(&mut self, cx: &mut Context<Self>) {
-        if self.active.grid.is_some() || self.active.hex.is_some() || self.active.special.is_some()
-        {
-            self.echo("Cannot enter prose mode in a special/grid/hex buffer", cx);
+        if Self::is_prose_disallowed_doc(&self.active) {
+            self.echo(
+                "Cannot enter prose mode in a special/grid/hex/log buffer",
+                cx,
+            );
             return;
         }
         if self.active.prose.is_some() {
@@ -1983,22 +2028,24 @@ fn concealed_line_prefix_len(line: &str) -> usize {
     }
 }
 
-/// Whether `selected` itself is wrapped in `delim` (handling `*` vs `**` vs
-/// `***` so italic doesn't strip half of a `**bold**` delimiter).
+/// Whether `selected` itself is wrapped in `delim` (handling `*` / `**` / `***`
+/// and `_` / `__` / `___` runs so italic doesn't strip half of a bold delimiter).
 fn delim_wraps_inner(selected: &str, delim: &str) -> bool {
     if delim == "*" || delim == "**" {
-        let lead = selected.bytes().take_while(|&b| b == b'*').count();
-        let trail = selected.bytes().rev().take_while(|&b| b == b'*').count();
-        if lead + trail > selected.len() {
-            return false;
+        for ch in *b"*_" {
+            let lead = selected.bytes().take_while(|&b| b == ch).count();
+            let trail = selected.bytes().rev().take_while(|&b| b == ch).count();
+            if lead + trail <= selected.len() && star_run_matches_delim(lead, trail, delim) {
+                return true;
+            }
         }
-        return star_run_matches_delim(lead, trail, delim);
+        return false;
     }
     selected.starts_with(delim) && selected.ends_with(delim)
 }
 
 /// Whether `line[rel_s..rel_e]` is directly enclosed by `delim` in `line`
-/// (handling `*` vs `**` vs `***` star runs cleanly).
+/// (handling `*` / `**` / `***` and `_` / `__` / `___` runs cleanly).
 fn delim_wraps_outside(line: &str, rel_s: usize, rel_e: usize, delim: &str) -> bool {
     let dlen = delim.len();
     if rel_s < dlen
@@ -2009,13 +2056,14 @@ fn delim_wraps_outside(line: &str, rel_s: usize, rel_e: usize, delim: &str) -> b
         return false;
     }
     if delim == "*" || delim == "**" {
-        let lead = line[..rel_s]
-            .bytes()
-            .rev()
-            .take_while(|&b| b == b'*')
-            .count();
-        let trail = line[rel_e..].bytes().take_while(|&b| b == b'*').count();
-        return star_run_matches_delim(lead, trail, delim);
+        for ch in *b"*_" {
+            let lead = line[..rel_s].bytes().rev().take_while(|&b| b == ch).count();
+            let trail = line[rel_e..].bytes().take_while(|&b| b == ch).count();
+            if star_run_matches_delim(lead, trail, delim) {
+                return true;
+            }
+        }
+        return false;
     }
     &line[rel_s - dlen..rel_s] == delim && &line[rel_e..rel_e + dlen] == delim
 }

@@ -119,6 +119,7 @@ pub enum ProseOp {
     SetFocus(String),
     SetLens(String),
     SetWordGoal(usize),
+    SetBookIndent(bool),
     GotoHeading(usize),
     InsertImage(String),
     OpenBuffer { name: String, text: String },
