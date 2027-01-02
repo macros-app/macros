@@ -846,16 +846,14 @@ impl Editor {
     // --- kill-buffer / quit ----------------------------------------------
 }
 
-/// Whether `c` is a line-break character that a single-line minibuffer must
-/// never capture (LF, CR, or Unicode line/paragraph separator).
-fn is_line_break(c: char) -> bool {
-    matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}')
-}
-
 /// Remove any line-break characters from `text`, preserving spaces verbatim.
 fn strip_line_breaks(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains(is_line_break) {
-        std::borrow::Cow::Owned(text.chars().filter(|&c| !is_line_break(c)).collect())
+    if text.contains(crate::util::is_line_break) {
+        std::borrow::Cow::Owned(
+            text.chars()
+                .filter(|&c| !crate::util::is_line_break(c))
+                .collect(),
+        )
     } else {
         std::borrow::Cow::Borrowed(text)
     }
@@ -864,8 +862,8 @@ fn strip_line_breaks(text: &str) -> std::borrow::Cow<'_, str> {
 /// The first line of `text` minus leading/trailing line endings, and whether
 /// non-empty text followed it (a lone leading/trailing newline doesn't count).
 fn single_line(text: &str) -> (&str, bool) {
-    let trimmed = text.trim_matches(is_line_break);
-    match trimmed.find(is_line_break) {
+    let trimmed = text.trim_matches(crate::util::is_line_break);
+    match trimmed.find(crate::util::is_line_break) {
         Some(i) => (&trimmed[..i], true),
         None => (trimmed, false),
     }

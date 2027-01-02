@@ -498,7 +498,7 @@ fn lookup_exact_in_lines(lines: &[Line], host: &str, user: &str, port: &str) -> 
                 && l.get("port").unwrap_or("") == port
         })
         .and_then(Line::password)
-        .map(str::to_string)
+        .map(|s| crate::util::trim_trailing_line_breaks(s).to_string())
 }
 
 /// Apply an [`AuthinfoSync`] snapshot directly into the current `ScriptEngine`
@@ -574,12 +574,12 @@ fn find_password(lines: &[Line], q: Query) -> Option<String> {
         .iter()
         .find(|l| l.matches(q))
         .and_then(Line::password)
-        .map(str::to_string)
+        .map(|s| crate::util::trim_trailing_line_breaks(s).to_string())
 }
 
 /// Whether `passphrase` is usable: one non-empty line.
 fn check_passphrase(passphrase: &str) -> Result<(), AuthError> {
-    if passphrase.is_empty() || passphrase.contains(['\r', '\n']) {
+    if passphrase.is_empty() || passphrase.contains(crate::util::is_line_break) {
         return Err(AuthError::BadPassphrase);
     }
     Ok(())
@@ -628,11 +628,11 @@ fn lookup(q: Query) -> Option<String> {
 /// write the in-memory store is left as it was.
 fn save(q: Query, password: &str) -> Result<(), AuthError> {
     // A pasted key often carries a trailing newline; anything inside is an error.
-    let password = password.trim_end_matches(['\r', '\n']);
-    if password.contains(['\r', '\n'])
-        || q.host.contains(['\r', '\n'])
-        || q.user.contains(['\r', '\n'])
-        || q.port.contains(['\r', '\n'])
+    let password = crate::util::trim_trailing_line_breaks(password);
+    if password.contains(crate::util::is_line_break)
+        || q.host.contains(crate::util::is_line_break)
+        || q.user.contains(crate::util::is_line_break)
+        || q.port.contains(crate::util::is_line_break)
     {
         return Err(AuthError::MultiLineSecret);
     }
@@ -649,7 +649,7 @@ fn save(q: Query, password: &str) -> Result<(), AuthError> {
 
 /// Remember an unsaved password for the rest of the session (memory only).
 fn remember(q: Query, password: &str) {
-    let password = password.trim_end_matches(['\r', '\n']);
+    let password = crate::util::trim_trailing_line_breaks(password);
     SESSION.with_borrow_mut(|lines| upsert(lines, q, password));
 }
 
@@ -811,14 +811,17 @@ pub(crate) fn validate_secret_fields(
     if host.trim().is_empty() {
         return Err("Host / machine name is required".to_string());
     }
-    if host.contains(['\r', '\n']) || user.contains(['\r', '\n']) || port.contains(['\r', '\n']) {
+    if host.contains(crate::util::is_line_break)
+        || user.contains(crate::util::is_line_break)
+        || port.contains(crate::util::is_line_break)
+    {
         return Err("Host, user, and port must be single-line values".to_string());
     }
-    let trimmed_pw = password.trim_end_matches(['\r', '\n']);
+    let trimmed_pw = crate::util::trim_trailing_line_breaks(password);
     if trimmed_pw.is_empty() {
         return Err("Password / token is required".to_string());
     }
-    if trimmed_pw.contains(['\r', '\n']) {
+    if trimmed_pw.contains(crate::util::is_line_break) {
         return Err(AuthError::MultiLineSecret.to_string());
     }
     Ok(())
@@ -956,7 +959,7 @@ impl UnlockedVault {
         self.store
             .reload_if_changed_on_disk()
             .map_err(|e| e.to_string())?;
-        let password = password.trim_end_matches(['\r', '\n']);
+        let password = crate::util::trim_trailing_line_breaks(password);
         let before = self.store.lines.clone();
         upsert(
             &mut self.store.lines,
@@ -1265,18 +1268,39 @@ mod tests {
 
         // Trailing newline (common when pasting) is accepted cleanly.
         assert!(validate_secret_fields("api.example.com", "", "", "tok_123\n").is_ok());
+        assert!(validate_secret_fields("api.example.com", "", "", "tok_123\u{2028}").is_ok());
+        assert!(validate_secret_fields("api.example.com", "", "", "a\u{2028}b").is_err());
 
         // `remember` strips trailing newlines consistently with `save`, and
         // `check_passphrase` rejects CR as well as LF.
         assert!(check_passphrase("ok").is_ok());
         assert!(check_passphrase("bad\npass").is_err());
         assert!(check_passphrase("bad\rpass").is_err());
+        assert!(check_passphrase("bad\u{2028}pass").is_err());
         remember(Query::new("mem-host", "u", ""), "tok_mem\r\n");
         assert_eq!(
             lookup(Query::new("mem-host", "u", "")).as_deref(),
             Some("tok_mem")
         );
         lock();
+
+        // Reading entries with trailing line breaks strips them cleanly.
+        let lines = vec![Line::Entry(vec![
+            ("machine".into(), "api.cloudflare.com".into()),
+            ("login".into(), "macros-analytics".into()),
+            ("password".into(), "tok_abc\r\u{2028}".into()),
+        ])];
+        assert_eq!(
+            find_password(
+                &lines,
+                Query::new("api.cloudflare.com", "macros-analytics", "")
+            ),
+            Some("tok_abc".into())
+        );
+        assert_eq!(
+            lookup_exact_in_lines(&lines, "api.cloudflare.com", "macros-analytics", ""),
+            Some("tok_abc".into())
+        );
 
         // Mask length clamps to [8, 24] bullets and never leaks characters.
         assert_eq!(mask_secret_display(3).chars().count(), 8);

@@ -1873,8 +1873,11 @@ mod tests {
         f.delete();
         assert_eq!(f.text, "éllo");
         f.move_end(false);
-        f.insert_str("!\nignored");
+        f.insert_str("!\nignored\u{2028}");
         assert_eq!(f.text, "éllo!ignored");
+        let seeded = TextFieldState::new("zone-123\r\n");
+        assert_eq!(seeded.text, "zone-123");
+        assert_eq!(seeded.cursor, 8);
         f.clear();
         assert_eq!(f.text, "");
         assert_eq!(f.cursor, 0);

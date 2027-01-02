@@ -89,7 +89,11 @@ pub(super) fn is_masked_field(id: &FieldId) -> bool {
 
 impl TextFieldState {
     pub fn new(text: impl Into<String>) -> Self {
-        let text = text.into();
+        let text: String = text
+            .into()
+            .chars()
+            .filter(|&c| !crate::util::is_line_break(c))
+            .collect();
         let cursor = text.chars().count();
         Self {
             text,
@@ -157,7 +161,10 @@ impl TextFieldState {
     }
 
     pub fn insert_str(&mut self, s: &str) {
-        let clean: String = s.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        let clean: String = s
+            .chars()
+            .filter(|&c| !crate::util::is_line_break(c))
+            .collect();
         if clean.is_empty() {
             return;
         }
