@@ -2104,6 +2104,128 @@ mod abbrev_hook_injection {
         engine.adjust_markers(0, 0, 2);
         assert_eq!(pos("bm"), "6");
     }
+
+    #[test]
+    fn read_only_guards_for_rectangles_registers_abbrevs_yasnippet_and_shell_command() {
+        let (engine, _rx) = ScriptEngine::new();
+        for m in [
+            "rectangles",
+            "registers",
+            "abbrev",
+            "yasnippet",
+            "shell-command",
+        ] {
+            load_with_deps(&engine, m);
+        }
+
+        let assert_ro = |label: &str, cmds: &[EditorCommand]| {
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, EditorCommand::Message(m) if m == "Buffer is read-only")),
+                "{label}: expected read-only message, got {cmds:?}"
+            );
+            assert!(
+                !cmds.iter().any(|c| matches!(
+                    c,
+                    EditorCommand::Insert(_)
+                        | EditorCommand::InsertAt { .. }
+                        | EditorCommand::DeleteRegion { .. }
+                        | EditorCommand::ReplaceRegion { .. }
+                        | EditorCommand::GotoChar(_)
+                        | EditorCommand::SnippetExpand(_)
+                        | EditorCommand::ReadString { .. }
+                        | EditorCommand::ReadChar { .. }
+                )),
+                "{label}: must not edit, prompt, or move point on read-only: {cmds:?}"
+            );
+        };
+
+        // 1. Rectangles on read-only buffer preserve *killed-rectangle* and emit no edits.
+        engine.set_snapshot(EditorSnapshot {
+            name: "ro.txt".into(),
+            text: Rope::from_str("abcdef\n123456\n"),
+            point: 11,
+            region: Some((1, 11)),
+            selections: vec![(1, 11)],
+            read_only: true,
+            ..Default::default()
+        });
+        engine
+            .eval(r#"(set! *killed-rectangle* '("ORIG"))"#)
+            .unwrap();
+        for cmd in [
+            "(kill-rectangle)",
+            "(delete-rectangle)",
+            "(open-rectangle)",
+            "(clear-rectangle)",
+            "(yank-rectangle)",
+            "(string-rectangle)",
+            "(rectangle-number-lines)",
+        ] {
+            assert_ro(cmd, &engine.eval(cmd).unwrap().commands);
+        }
+        assert_eq!(
+            engine.eval("*killed-rectangle*").unwrap().value.as_deref(),
+            Some(r#"("ORIG")"#)
+        );
+
+        // 2. Registers: insert-register (and C-u copy-to-register / copy-rectangle-to-register).
+        engine
+            .eval(r#"(set-register "a" (cons "text" "INJECTED"))"#)
+            .unwrap();
+        engine.eval("(set! *reg-arg* 4)").unwrap();
+        engine.eval("(set! *reg-region* (list 0 4))").unwrap();
+        engine.eval("(set! *reg-rect* (list 0 1 1 4))").unwrap();
+        for cmd in [
+            "(insert-register)",
+            r#"(insert-register-finish "a")"#,
+            r#"(copy-to-register-finish "b")"#,
+            r#"(copy-rectangle-to-register-finish "c")"#,
+        ] {
+            assert_ro(cmd, &engine.eval(cmd).unwrap().commands);
+        }
+
+        // 3. Abbrev & YASnippet on read-only buffer.
+        engine.set_snapshot(EditorSnapshot {
+            name: "ro.txt".into(),
+            text: Rope::from_str("fn"),
+            point: 2,
+            read_only: true,
+            ..Default::default()
+        });
+        engine
+            .eval(r#"(define-abbrev 'global-abbrev-table "fn" "function")"#)
+            .unwrap();
+        for cmd in ["(expand-abbrev)", "(abbrev-prefix-mark)", "(yas-expand)"] {
+            assert_ro(cmd, &engine.eval(cmd).unwrap().commands);
+        }
+        assert_eq!(
+            engine.eval("*abbrev-last*").unwrap().value.as_deref(),
+            Some("#f")
+        );
+
+        // 4. Shell-command insert / replace on read-only refuses without running the command.
+        let sentinel =
+            std::env::temp_dir().join(format!("macros-ro-shell-sentinel-{}", std::process::id()));
+        let _ = std::fs::remove_file(&sentinel);
+        let sh_cmd = format!(
+            r#"(shell-command-run "/tmp" "touch {} && echo HI" #t)"#,
+            sentinel.display()
+        );
+        assert_ro("shell-command-run", &engine.eval(&sh_cmd).unwrap().commands);
+        let sh_reg = format!(
+            r#"(shell-command-on-region-run "/tmp" 0 2 "fn" "touch {} && echo HI" #t)"#,
+            sentinel.display()
+        );
+        assert_ro(
+            "shell-command-on-region-run",
+            &engine.eval(&sh_reg).unwrap().commands,
+        );
+        assert!(
+            !sentinel.exists(),
+            "read-only shell command must not spawn external command"
+        );
+    }
 }
 
 mod minor_mode_stack_lib {

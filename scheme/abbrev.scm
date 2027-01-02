@@ -25,22 +25,25 @@
                                          name " -> " exp)))))))))
 
 (define (abbrev--inverse-add-interactively tname kind)
-  (let ((wb (abbrev--word-before)))
-    (if (not wb)
-        (message (string-append "No " kind " abbrev: nothing before point"))
-        (read-string
-         (string-append "Expansion for " kind " abbrev \"" (cdr wb) "\": ")
-         (lambda (exp)
-           (if (string=? exp "")
-               (message "No expansion given")
-               (begin
-                 (define-abbrev (string->symbol tname) (cdr wb) exp)
-                 ;; Expand the word in place, like inverse-add-abbrev.
-                 (delete-region (car wb) (point))
-                 (goto-char (car wb))
-                 (insert exp)
-                 (message (string-append "Defined " kind " abbrev: "
-                                         (cdr wb))))))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((wb (abbrev--word-before)))
+        (if (not wb)
+            (message (string-append "No " kind " abbrev: nothing before point"))
+            (read-string
+             (string-append "Expansion for " kind " abbrev \"" (cdr wb) "\": ")
+             (lambda (exp)
+               (cond
+                 ((buffer-read-only?) (message "Buffer is read-only"))
+                 ((string=? exp "") (message "No expansion given"))
+                 (else
+                   (define-abbrev (string->symbol tname) (cdr wb) exp)
+                   ;; Expand the word in place, like inverse-add-abbrev.
+                   (delete-region (car wb) (point))
+                   (goto-char (car wb))
+                   (insert exp)
+                   (message (string-append "Defined " kind " abbrev: "
+                                           (cdr wb)))))))))))
 
 (define (add-global-abbrev)
   (abbrev--define-interactively "global-abbrev-table" "global"))
@@ -74,24 +77,26 @@
 ;; fat-finger for it.)
 
 (define (unexpand-abbrev)
-  (let ((rec *abbrev-last*))
-    (if (and rec (string=? (nth rec 3) (current-buffer)))
-        (let* ((word (nth rec 0))
-               (exp (nth rec 1))
-               (start (nth rec 2))
-               ;; buffer offsets are BYTES; string-length counts chars.
-               (end (+ start (utf8-length exp))))
-          (if (and (>= start 0)
-                   (<= end (point-max))
-                   (string=? (buffer-substring start end) exp))
-              (begin
-                (delete-region start end)
-                (goto-char start)
-                (insert word)
-                (set! *abbrev-last* #f)
-                (message "Unexpanded"))
-              (message "No abbrev expansion at its original location")))
-        (message "No abbrev expansion to undo"))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((rec *abbrev-last*))
+        (if (and rec (string=? (nth rec 3) (current-buffer)))
+            (let* ((word (nth rec 0))
+                   (exp (nth rec 1))
+                   (start (nth rec 2))
+                   ;; buffer offsets are BYTES; string-length counts chars.
+                   (end (+ start (utf8-length exp))))
+              (if (and (>= start 0)
+                       (<= end (point-max))
+                       (string=? (buffer-substring start end) exp))
+                  (begin
+                    (delete-region start end)
+                    (goto-char start)
+                    (insert word)
+                    (set! *abbrev-last* #f)
+                    (message "Unexpanded"))
+                  (message "No abbrev expansion at its original location")))
+            (message "No abbrev expansion to undo")))))
 
 (register-command 'unexpand-abbrev)
 
@@ -103,9 +108,12 @@
 (define *abbrev--prefix-mark* #f)   ; (position buffer) while armed
 
 (define (abbrev-prefix-mark)
-  (set! *abbrev--prefix-mark* (list (point) (current-buffer)))
-  (insert "-")
-  (message "Abbrev prefix marked"))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (begin
+        (set! *abbrev--prefix-mark* (list (point) (current-buffer)))
+        (insert "-")
+        (message "Abbrev prefix marked"))))
 
 ;; The abbrev starts at the mark; the hyphen the mark inserted is part of the
 ;; replaced span, so prefix + expansion remain and the hyphen goes away. The

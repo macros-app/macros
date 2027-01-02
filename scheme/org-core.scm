@@ -568,11 +568,20 @@
         ((>= (car (car headings)) line) (car headings))
         (else (org--next-heading-from (cdr headings) line))))
 
+;; Number of content lines in `lines`, excluding the single trailing "" sentinel
+;; produced by splitting a buffer/file that ends with a newline. Structural
+;; subtree edits (move, refile, capture, archive, insert-heading) pass this as
+;; `total` to `org--subtree-end` so the trailing newline stays at EOF instead of
+;; travelling inside the last subtree.
+(define (org--content-line-count lines)
+  (let ((n (length lines)))
+    (if (and (> n 1) (equal? (nth lines (- n 1)) "")) (- n 1) n)))
+
 ;; Last line of the subtree rooted at line `start` (level `lvl`) in a raw
 ;; `lines` list — the on-disk twin of org--subtree-end below, shared by refile
 ;; and capture, which walk files that aren't the active buffer.
 (define (org--subtree-end-in lines start lvl)
-  (let ((n (length lines)))
+  (let ((n (org--content-line-count lines)))
     (let loop ((i (+ start 1)))
       (cond ((>= i n) (- n 1))
             ((let ((l (org--heading-level (nth lines i)))) (and l (<= l lvl))) (- i 1))
@@ -915,14 +924,17 @@
 
 ;; M-RET — insert a sibling headline just after the current subtree.
 (define-command (org-insert-heading)
-  (let* ((H (org--heading-line-at-point))
-         (headings (org--headings)) (total (org--total-lines))
-         (lvl (if H (nth (org--find-heading headings H) 1) 1))
-         (end (if H (org--subtree-end H lvl headings total) (buffer-line)))
-         (pos (+ (org--line-start end) (utf8-length (org--line-text end))))
-         (stars (string-repeat "*" lvl)))
-    (insert-at pos (string-append "\n" stars " "))
-    (goto-char (+ pos 1 (string-length stars) 1))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((H (org--heading-line-at-point))
+             (lines (org--lines)) (headings (org--headings))
+             (ctotal (org--content-line-count lines))
+             (lvl (if H (nth (org--find-heading headings H) 1) 1))
+             (end (if H (org--subtree-end H lvl headings ctotal) (buffer-line)))
+             (pos (+ (lines-byte-offset lines end) (utf8-length (org--line-text-in lines end))))
+             (stars (string-repeat "*" lvl)))
+        (insert-at pos (string-append "\n" stars " "))
+        (goto-char (+ pos 1 (string-length stars) 1)))))
 
 ;; C-x n s — narrow the buffer to the subtree at point, from its headline
 ;; to the next headline of the same or a higher level (Emacs
@@ -941,25 +953,28 @@
 
 ;; M-down — move the subtree at point below its next sibling.
 (define-command (org-move-subtree-down)
-  (let ((H (org--heading-line-at-point)))
-    (when H
-      (let* ((lines (org--lines)) (headings (org--headings)) (total (length lines))
-             (lvl (nth (org--find-heading headings H) 1))
-             (end (org--subtree-end H lvl headings total))
-             (next (org--next-heading-from headings (+ end 1))))
-        ;; Only a true sibling (same level) — a shallower heading after the
-        ;; subtree is the parent's next sibling, not ours (mirrors
-        ;; org--prev-sibling).
-        (if (and next (= (nth next 1) lvl))
-            (let* ((H2 (car next))
-                   (end2 (org--subtree-end H2 (nth next 1) headings total))
-                   (blockA (org--slice lines H end))
-                   (blockB (org--slice lines (+ end 1) end2))
-                   (before (org--slice lines 0 (- H 1)))
-                   (after  (org--slice lines (+ end2 1) (- total 1))))
-              (org--replace-all (join-lines (append before blockB blockA after)))
-              (goto-line (+ H (length blockB))))
-            (message "No sibling below"))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((H (org--heading-line-at-point)))
+        (when H
+          (let* ((lines (org--lines)) (headings (org--headings))
+                 (total (length lines)) (ctotal (org--content-line-count lines))
+                 (lvl (nth (org--find-heading headings H) 1))
+                 (end (org--subtree-end H lvl headings ctotal))
+                 (next (org--next-heading-from headings (+ end 1))))
+            ;; Only a true sibling (same level) — a shallower heading after the
+            ;; subtree is the parent's next sibling, not ours (mirrors
+            ;; org--prev-sibling).
+            (if (and next (= (nth next 1) lvl))
+                (let* ((H2 (car next))
+                       (end2 (org--subtree-end H2 (nth next 1) headings ctotal))
+                       (blockA (org--slice lines H end))
+                       (blockB (org--slice lines (+ end 1) end2))
+                       (before (org--slice lines 0 (- H 1)))
+                       (after  (org--slice lines (+ end2 1) (- total 1))))
+                  (org--replace-all (join-lines (append before blockB blockA after)))
+                  (goto-line (+ H (length blockB))))
+                (message "No sibling below")))))))
 
 ;; M-up — move the subtree at point above its previous sibling.
 (define (org--prev-sibling headings H lvl)
@@ -973,21 +988,24 @@
 ;; visible to reads in the same command, so re-reading point would move the wrong
 ;; subtree the wrong way.
 (define-command (org-move-subtree-up)
-  (let ((H (org--heading-line-at-point)))
-    (when H
-      (let* ((lines (org--lines)) (headings (org--headings)) (total (length lines))
-             (lvl (nth (org--find-heading headings H) 1))
-             (prev (org--prev-sibling headings H lvl)))
-        (if prev
-            (let* ((P (car prev))
-                   (endH (org--subtree-end H lvl headings total))
-                   (blockP (org--slice lines P (- H 1)))   ; prev sibling's subtree
-                   (blockH (org--slice lines H endH))       ; this subtree
-                   (before (org--slice lines 0 (- P 1)))
-                   (after  (org--slice lines (+ endH 1) (- total 1))))
-              (org--replace-all (join-lines (append before blockH blockP after)))
-              (goto-line P))
-            (message "No sibling above"))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((H (org--heading-line-at-point)))
+        (when H
+          (let* ((lines (org--lines)) (headings (org--headings))
+                 (total (length lines)) (ctotal (org--content-line-count lines))
+                 (lvl (nth (org--find-heading headings H) 1))
+                 (prev (org--prev-sibling headings H lvl)))
+            (if prev
+                (let* ((P (car prev))
+                       (endH (org--subtree-end H lvl headings ctotal))
+                       (blockP (org--slice lines P (- H 1)))   ; prev sibling's subtree
+                       (blockH (org--slice lines H endH))       ; this subtree
+                       (before (org--slice lines 0 (- P 1)))
+                       (after  (org--slice lines (+ endH 1) (- total 1))))
+                  (org--replace-all (join-lines (append before blockH blockP after)))
+                  (goto-line P))
+                (message "No sibling above")))))))
 
 ;; C-c C-q — set the headline's tags (colon- or space-separated input). The
 ;; heading line is captured in the callback closure (read-string accepts one).

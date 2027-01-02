@@ -1828,4 +1828,125 @@ Body text.
             "expected shifted 2nd planning line, got: {rep_cmds:?}"
         );
     }
+
+    #[test]
+    fn org_subtree_edits_preserve_trailing_newline_and_multiline_planning() {
+        let doc = "* First\nBody 1\n* Second\nBody 2\n";
+        let e = engine_at("notes.org", "/tmp/notes.org", doc, 0, 0);
+
+        // org-move-subtree-down keeps trailing newline at EOF without inserting a blank line.
+        let down_cmds = e.eval("(org-move-subtree-down)").unwrap().commands;
+        assert!(
+            down_cmds.iter().any(|c| matches!(
+                c,
+                EditorCommand::ReplaceRegion { text, .. }
+                    if text == "* Second\nBody 2\n* First\nBody 1\n"
+            )),
+            "move-down corrupted trailing newline: {down_cmds:?}"
+        );
+        assert!(
+            down_cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::GotoLine(2))),
+            "move-down landed on wrong line: {down_cmds:?}"
+        );
+
+        // org-move-subtree-up on the last subtree preserves trailing newline too.
+        let e_up = engine_at("notes.org", "/tmp/notes.org", doc, 15, 2);
+        let up_cmds = e_up.eval("(org-move-subtree-up)").unwrap().commands;
+        assert!(
+            up_cmds.iter().any(|c| matches!(
+                c,
+                EditorCommand::ReplaceRegion { text, .. }
+                    if text == "* Second\nBody 2\n* First\nBody 1\n"
+            )),
+            "move-up corrupted trailing newline: {up_cmds:?}"
+        );
+
+        // org-insert-heading at EOF with trailing newline inserts before the trailing \n.
+        let single = "* First\nBody 1\n";
+        let e_ins = engine_at("notes.org", "/tmp/notes.org", single, 0, 0);
+        let ins_cmds = e_ins.eval("(org-insert-heading)").unwrap().commands;
+        assert!(
+            ins_cmds.iter().any(|c| matches!(
+                c,
+                EditorCommand::InsertAt { pos: 14, text } if text == "\n* "
+            )),
+            "insert-heading inserted past trailing newline: {ins_cmds:?}"
+        );
+
+        // org--inbuffer-refile preserves trailing newline in both directions.
+        let ref_cmds = e.eval("(org--inbuffer-refile 0 2 1)").unwrap().commands;
+        assert!(
+            ref_cmds.iter().any(|c| matches!(
+                c,
+                EditorCommand::ReplaceRegion { text, .. }
+                    if text == "* Second\nBody 2\n** First\nBody 1\n"
+            )),
+            "inbuffer-refile corrupted trailing newline: {ref_cmds:?}"
+        );
+
+        // org--capture-under-headline on the last headline keeps trailing newline & line index.
+        let cap = v(
+            &e,
+            r#"(org--capture-under-headline "Notes" "* New" (split-many "* Notes\nExisting\n" "\n"))"#,
+        );
+        assert_eq!(cap, r#"("* Notes\nExisting\n** New\n" . 2)"#);
+
+        // org--subtree-text excludes the trailing "" sentinel, and org--delete-subtree keeps \n.
+        assert_eq!(
+            v(&e_up, "(org--subtree-text 2)"),
+            r#"(1 "* Second" "Body 2")"#
+        );
+        let del_cmds = e_up.eval("(org--delete-subtree 2)").unwrap().commands;
+        assert!(
+            del_cmds.iter().any(|c| matches!(
+                c,
+                EditorCommand::ReplaceRegion { start: 15, end: 31, text } if text.is_empty()
+            )),
+            "delete-subtree should drop last subtree while keeping preceding newline: {del_cmds:?}"
+        );
+
+        // org--block-add-property keeps all contiguous planning lines before :PROPERTIES:.
+        assert_eq!(
+            v(
+                &e,
+                r#"(org--block-add-property (list "* T" "SCHEDULED: <2026-05-01>" "DEADLINE: <2026-05-05>" "Body") ":ARCHIVE_TIME: [x]")"#
+            ),
+            r#"("* T" "SCHEDULED: <2026-05-01>" "DEADLINE: <2026-05-05>" "  :PROPERTIES:" "  :ARCHIVE_TIME: [x]" "  :END:" "Body")"#
+        );
+
+        // Read-only Org buffer refuses structural subtree mutations cleanly.
+        e.set_snapshot(EditorSnapshot {
+            name: "notes.org".into(),
+            path: "/tmp/notes.org".into(),
+            text: Rope::from_str(doc),
+            point: 0,
+            line: 0,
+            read_only: true,
+            ..Default::default()
+        });
+        for cmd in [
+            "(org-move-subtree-down)",
+            "(org-move-subtree-up)",
+            "(org-insert-heading)",
+        ] {
+            let cmds = e.eval(cmd).unwrap().commands;
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, EditorCommand::Message(m) if m == "Buffer is read-only")),
+                "{cmd} should report read-only: {cmds:?}"
+            );
+            assert!(
+                !cmds.iter().any(|c| matches!(
+                    c,
+                    EditorCommand::ReplaceRegion { .. }
+                        | EditorCommand::InsertAt { .. }
+                        | EditorCommand::GotoChar(_)
+                        | EditorCommand::GotoLine(_)
+                )),
+                "{cmd} should not mutate or move point on read-only: {cmds:?}"
+            );
+        }
+    }
 }

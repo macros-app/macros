@@ -422,12 +422,15 @@
 (define *abbrev-last* #f)
 
 (define (abbrev--expand-at start end word exp hook)
-  (set! *abbrev-last*
-        (list word exp start (current-buffer)))
-  (delete-region start end)
-  (goto-char start)
-  (insert exp)
-  (when hook (abbrev--call-pred hook exp)))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (begin
+        (set! *abbrev-last*
+              (list word exp start (current-buffer)))
+        (delete-region start end)
+        (goto-char start)
+        (insert exp)
+        (when hook (abbrev--call-pred hook exp)))))
 
 ;; The predicate chain shared by every expansion entry point: find the
 ;; abbrev, run :enable-function then :ts-context, apply case rules, expand.
@@ -435,24 +438,26 @@
 ;; it may be shorter than the span, e.g. the prefix-mark hyphen). Returns #f
 ;; when a predicate declined (silent, like Emacs).
 (define (abbrev--expand-named start end word)
-  (let ((entry (abbrev-symbol word)))
-    (cond
-      ((not entry)
-       (message (string-append "No abbrev: " word)))
-      ((let ((pred (cdr (assoc 'enable-function entry))))
-         (and pred (not (abbrev--call-pred pred word))))
-       #f)  ; predicate declined — stay silent, like Emacs
-      ;; Buffer offsets are BYTES for the span; WORD only shapes the lookup
-      ;; and the case rules, so no char/byte arithmetic on it here.
-      ((not (abbrev--ts-context-ok entry start end))
-       #f)  ; wrong syntax context — silent
-      (else
-       (let ((exp (abbrev--apply-case word
-                                      (cdr (assoc 'expansion entry))
-                                      entry)))
-         (abbrev--expand-at start end word exp
-                            (cdr (assoc 'hook entry)))
-         (message (string-append "Expanded: " word)))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((entry (abbrev-symbol word)))
+        (cond
+          ((not entry)
+           (message (string-append "No abbrev: " word)))
+          ((let ((pred (cdr (assoc 'enable-function entry))))
+             (and pred (not (abbrev--call-pred pred word))))
+           #f)  ; predicate declined — stay silent, like Emacs
+          ;; Buffer offsets are BYTES for the span; WORD only shapes the lookup
+          ;; and the case rules, so no char/byte arithmetic on it here.
+          ((not (abbrev--ts-context-ok entry start end))
+           #f)  ; wrong syntax context — silent
+          (else
+           (let ((exp (abbrev--apply-case word
+                                          (cdr (assoc 'expansion entry))
+                                          entry)))
+             (abbrev--expand-at start end word exp
+                                (cdr (assoc 'hook entry)))
+             (message (string-append "Expanded: " word))))))))
 
 ;; Scheme string literal escaping for the serialized forms: backslash and
 ;; quote, then ANY control char (<32 — \n, \t, \r, …) uniformly as a \u{hex};

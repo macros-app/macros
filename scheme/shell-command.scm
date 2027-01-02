@@ -70,6 +70,7 @@
 (define (shell-command-run dir cmd insert?)
   (let ((async (shell-command--async-form cmd)))
     (cond
+      ((and insert? (buffer-read-only?)) (message "Buffer is read-only"))
       ((equal? (trim cmd) "") (message "No command given"))
       (async (async-shell-command-run dir async))
       (else
@@ -86,13 +87,17 @@
 (define-command (shell-command)
   (let ((dir (buffer-directory))
         (insert? (> (prefix-count) 0)))
-    (read-string (if insert? "Shell command (insert output): " "Shell command: ")
-                 (lambda (cmd) (shell-command-run dir cmd insert?)))))
+    (if (and insert? (buffer-read-only?))
+        (message "Buffer is read-only")
+        (read-string (if insert? "Shell command (insert output): " "Shell command: ")
+                     (lambda (cmd) (shell-command-run dir cmd insert?))))))
 
 ;; --- M-| ----------------------------------------------------------------------
 (define (shell-command-on-region-run dir start end input cmd replace?)
-  (if (equal? (trim cmd) "")
-      (message "No command given")
+  (cond
+    ((and replace? (buffer-read-only?)) (message "Buffer is read-only"))
+    ((equal? (trim cmd) "") (message "No command given"))
+    (else
       (let* ((r (shell-command--run dir cmd input))
              (code (car r))
              (out (cadr r)))
@@ -105,20 +110,22 @@
                 (begin
                   (replace-region start end out)
                   (when (not (equal? code "0")) (message (shell-command--status code)))))
-            (shell-command--show code out)))))
+            (shell-command--show code out))))))
 
 (define-command (shell-command-on-region)
-  (if (not (region-active?))
-      (message "The mark is not set now, so there is no region")
-      (let ((dir (buffer-directory))
-            (start (region-beginning))
-            (end (region-end))
-            (input (region-text))
-            (replace? (> (prefix-count) 0)))
-        (read-string (if replace? "Shell command on region (replace): "
-                         "Shell command on region: ")
-                     (lambda (cmd)
-                       (shell-command-on-region-run dir start end input cmd replace?))))))
+  (let ((replace? (> (prefix-count) 0)))
+    (cond
+      ((and replace? (buffer-read-only?)) (message "Buffer is read-only"))
+      ((not (region-active?)) (message "The mark is not set now, so there is no region"))
+      (else
+        (let ((dir (buffer-directory))
+              (start (region-beginning))
+              (end (region-end))
+              (input (region-text)))
+          (read-string (if replace? "Shell command on region (replace): "
+                           "Shell command on region: ")
+                       (lambda (cmd)
+                         (shell-command-on-region-run dir start end input cmd replace?))))))))
 
 ;; --- M-& ----------------------------------------------------------------------
 ;; One async command at a time on lib-async's "async-shell-command" lane; C-g

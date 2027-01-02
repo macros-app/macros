@@ -147,10 +147,11 @@
 
 ;; (root-level . subtree-lines) for the subtree rooted at heading H.
 (define (org--subtree-text H)
-  (let* ((headings (org--headings)) (total (org--total-lines))
+  (let* ((lines (org--lines)) (headings (org--headings))
+         (ctotal (org--content-line-count lines))
          (lvl (nth (org--find-heading headings H) 1))
-         (E (org--subtree-end H lvl headings total)))
-    (cons lvl (org--slice (org--lines) H E))))
+         (E (org--subtree-end H lvl headings ctotal)))
+    (cons lvl (org--slice lines H E))))
 
 ;; Shift the depth of every heading line in `lines` by `delta` (clamped ≥ 1 star).
 (define (org--shift-levels lines delta)
@@ -163,9 +164,10 @@
        lines))
 
 (define (org--delete-subtree H)
-  (let* ((headings (org--headings)) (total (org--total-lines))
+  (let* ((lines (org--lines)) (headings (org--headings))
+         (ctotal (org--content-line-count lines))
          (lvl (nth (org--find-heading headings H) 1))
-         (E (org--subtree-end H lvl headings total)))
+         (E (org--subtree-end H lvl headings ctotal)))
     (org--delete-lines H E)))
 
 ;; Insert `block` as the last child of the heading at `tline` (level `tlvl`) in
@@ -180,11 +182,12 @@
 
 ;; Reorder within the current buffer: move the subtree at H under heading tline.
 (define (org--inbuffer-refile H tline tlvl)
-  (let* ((lines (org--lines)) (total (length lines)) (headings (org--headings))
+  (let* ((lines (org--lines)) (total (length lines))
+         (ctotal (org--content-line-count lines)) (headings (org--headings))
          (slvl (nth (org--find-heading headings H) 1))
-         (E (org--subtree-end H slvl headings total))
+         (E (org--subtree-end H slvl headings ctotal))
          (block (org--shift-levels (org--slice lines H E) (- (+ tlvl 1) slvl)))
-         (Et (org--subtree-end tline tlvl headings total))
+         (Et (org--subtree-end tline tlvl headings ctotal))
          (without (append (org--slice lines 0 (- H 1)) (org--slice lines (+ E 1) (- total 1))))
          (blocklen (+ (- E H) 1))
          ;; The target's end sits after the moved block (a later heading, or an
@@ -252,12 +255,17 @@
 
 ;; Add the property line `prop` (":KEY: value") to the heading that heads
 ;; `block` (a subtree's lines): into its :PROPERTIES: drawer when it has one,
-;; else in a new drawer. Either way the drawer sits after the planning line —
-;; SCHEDULED/DEADLINE must stay directly under the heading to count.
+;; else in a new drawer. Either way the drawer sits after all contiguous
+;; planning lines — SCHEDULED/DEADLINE/CLOSED must stay directly under the
+;; heading to count.
 (define (org--block-add-property block prop)
-  (let* ((head (car block)) (rest (cdr block))
-         (plan (if (and (pair? rest) (org--planning-line? (car rest))) (list (car rest)) '()))
-         (body (if (null? plan) rest (cdr rest))))
+  (let* ((head (car block))
+         (split (let loop ((ls (cdr block)) (acc '()))
+                  (if (and (pair? ls) (org--planning-line? (car ls)))
+                      (loop (cdr ls) (cons (car ls) acc))
+                      (cons (reverse acc) ls))))
+         (plan (car split))
+         (body (cdr split)))
     (if (and (pair? body) (>= (string-match "^[ \t]*:PROPERTIES:[ \t]*$" (car body)) 0))
         (let loop ((ls (cdr body)) (acc (list (car body))))
           (cond ((null? ls) (append (list head) plan (reverse acc) (list (string-append "  " prop))))

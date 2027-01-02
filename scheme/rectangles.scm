@@ -129,14 +129,18 @@
 
 ;; C-x r k — delete the rectangle, saving it as the last killed rectangle.
 (define-command (kill-rectangle)
-  (rect--with-bounds
-   (lambda (top bottom left right)
-     (rect--save-kill (rectangle-extract top bottom left right))
-     (rect--delete top bottom left right))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (rect--with-bounds
+       (lambda (top bottom left right)
+         (rect--save-kill (rectangle-extract top bottom left right))
+         (rect--delete top bottom left right)))))
 
 ;; C-x r d — delete the rectangle without saving it.
 (define-command (delete-rectangle)
-  (rect--with-bounds rect--delete))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (rect--with-bounds rect--delete)))
 
 ;; C-x r M-w — save the rectangle as the last killed one, leaving the text.
 (define-command (copy-rectangle-as-kill)
@@ -150,7 +154,10 @@
 ;; the i-th row down at point's column (short rows are space-padded; rows past
 ;; the end of the buffer are added). Point ends after the last line.
 (define (insert-rectangle lines)
-  (unless (null? lines)
+  (cond
+    ((buffer-read-only?) (message "Buffer is read-only"))
+    ((null? lines) #f)
+    (else
     (let* ((p (point)) (tab (rect--tab))
            (row0 (line-of-pos p)) (col (display-column p tab))
            ;; Rows past the narrowing's end count as missing and are added at
@@ -187,48 +194,52 @@
           (let ((last (list-ref edits (- (length edits) 1))))
             (goto-char (+ (rect--shift edits (car last)) (utf8-length (caddr last)))))
           ;; Every edit lies before the added rows: point lands at the very end.
-          (goto-char (+ pm (rect--delta edits) (utf8-length tail) (if open-end 0 -1)))))))
+          (goto-char (+ pm (rect--delta edits) (utf8-length tail) (if open-end 0 -1))))))))
 
 ;; C-x r y — insert the last killed rectangle at point.
 (define-command (yank-rectangle)
-  (if (null? *killed-rectangle*)
-      (message "No rectangle to yank")
-      (insert-rectangle *killed-rectangle*)))
+  (cond ((buffer-read-only?) (message "Buffer is read-only"))
+        ((null? *killed-rectangle*) (message "No rectangle to yank"))
+        (else (insert-rectangle *killed-rectangle*))))
 
 ;; C-x r o — insert blank space filling the rectangle, shifting text right.
 ;; Lines that end before the left edge are left alone.
 (define-command (open-rectangle)
-  (rect--with-bounds
-   (lambda (top bottom left right)
-     (let* ((corner (rect--col-pos top left))
-            (edits (rect--rows top bottom
-                               (lambda (row)
-                                 (let ((r (rect--row row left left)))
-                                   (and (< (rect--start r) (line-end-pos (rect--start r)))
-                                        (list (rect--start r) (rect--end r)
-                                              (rect--spaces (+ (rect--before r) (- right left)
-                                                               (rect--after r))))))))))
-       (rect--apply edits)
-       (goto-char (rect--shift edits corner))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (rect--with-bounds
+       (lambda (top bottom left right)
+         (let* ((corner (rect--col-pos top left))
+                (edits (rect--rows top bottom
+                                   (lambda (row)
+                                     (let ((r (rect--row row left left)))
+                                       (and (< (rect--start r) (line-end-pos (rect--start r)))
+                                            (list (rect--start r) (rect--end r)
+                                                  (rect--spaces (+ (rect--before r) (- right left)
+                                                                   (rect--after r))))))))))
+           (rect--apply edits)
+           (goto-char (rect--shift edits corner)))))))
 
 ;; C-x r c — blank out the rectangle with spaces. A line ending inside it is
 ;; just cut at the left edge (no trailing whitespace), as in Emacs.
 (define-command (clear-rectangle)
-  (rect--with-bounds
-   (lambda (top bottom left right)
-     (let* ((corner (rect--col-pos top left))
-            (edits (rect--rows top bottom
-                               (lambda (row)
-                                 (let* ((r (rect--row row left right))
-                                        (s (rect--start r)) (e (rect--end r)))
-                                   (and (< s e)
-                                        (list s e
-                                              (if (and (= (rect--after r) 0) (= e (line-end-pos s)))
-                                                  (rect--spaces (rect--before r))
-                                                  (rect--spaces (+ (rect--before r) (- right left)
-                                                                   (rect--after r)))))))))))
-       (rect--apply edits)
-       (goto-char (rect--shift edits corner))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (rect--with-bounds
+       (lambda (top bottom left right)
+         (let* ((corner (rect--col-pos top left))
+                (edits (rect--rows top bottom
+                                   (lambda (row)
+                                     (let* ((r (rect--row row left right))
+                                            (s (rect--start r)) (e (rect--end r)))
+                                       (and (< s e)
+                                            (list s e
+                                                  (if (and (= (rect--after r) 0) (= e (line-end-pos s)))
+                                                      (rect--spaces (rect--before r))
+                                                      (rect--spaces (+ (rect--before r) (- right left)
+                                                                       (rect--after r)))))))))))
+           (rect--apply edits)
+           (goto-char (rect--shift edits corner)))))))
 
 ;; Replace every row of the rectangle with the result of (text-for i), i
 ;; counting rows from 0; short rows are padded out to the left edge first.
@@ -258,29 +269,33 @@
 ;; C-x r t — replace each row of the rectangle with a string read from the
 ;; minibuffer (a zero-width rectangle inserts it on every row).
 (define-command (string-rectangle)
-  (let ((b (rectangle-bounds)))
-    (if (not b)
-        (message "The mark is not set now, so there is no region")
-        (begin
-          (set! *rect-pending* b)
-          (read-string "String rectangle: " 'string-rectangle-finish)))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((b (rectangle-bounds)))
+        (if (not b)
+            (message "The mark is not set now, so there is no region")
+            (begin
+              (set! *rect-pending* b)
+              (read-string "String rectangle: " 'string-rectangle-finish))))))
 
 (define (string-rectangle-finish s)
   (let ((b *rect-pending*))
     (set! *rect-pending* #f)
-    (when b
-      (apply rect--replace-rows (append b (list (lambda (i) s)))))))
+    (cond ((buffer-read-only?) (message "Buffer is read-only"))
+          (b (apply rect--replace-rows (append b (list (lambda (i) s))))))))
 
 ;; C-x r N — number the rectangle's lines from 1, inserting "N " at its left
 ;; edge (numbers right-aligned to the widest).
 (define-command (rectangle-number-lines)
-  (rect--with-bounds
-   (lambda (top bottom left right)
-     (let ((width (string-length (number->string (+ 1 (- bottom top))))))
-       (rect--replace-rows top bottom left left
-                           (lambda (i)
-                             (let ((n (number->string (+ i 1))))
-                               (string-append (rect--spaces (- width (string-length n))) n " "))))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (rect--with-bounds
+       (lambda (top bottom left right)
+         (let ((width (string-length (number->string (+ 1 (- bottom top))))))
+           (rect--replace-rows top bottom left left
+                               (lambda (i)
+                                 (let ((n (number->string (+ i 1))))
+                                   (string-append (rect--spaces (- width (string-length n))) n " ")))))))))
 
 (define-key "fundamental" "ctrl-x r k" 'kill-rectangle)
 (define-key "fundamental" "ctrl-x r d" 'delete-rectangle)
