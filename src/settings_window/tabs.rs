@@ -74,6 +74,9 @@ impl SettingsWindow {
         let restore_last_opened_files = settings.restore_last_opened_files();
         let split_action = settings.split_action_for(None);
         let magit_display_mode = settings.magit_display_mode().to_string();
+        let file_explorer_style = settings.file_explorer_style();
+        let file_explorer_position = settings.file_explorer_position();
+        let file_explorer_show_hidden = settings.file_explorer_show_hidden();
         let auto_update = settings.auto_update();
         let notify_on_finish = settings.notify_on_finish();
         let server = settings.server();
@@ -314,6 +317,85 @@ impl SettingsWindow {
             ),
         ];
 
+        let file_explorer_rows = vec![
+            setting_row(
+                p,
+                "File Explorer",
+                "Sidebar opened by Cmd+B / Cmd+Shift+E (dired-sidebar remains available via M-x dired-sidebar)",
+                self.is_overridden("file-explorer", cx),
+                self.opt_reset_btn(p, "file-explorer", cx),
+                dropdown(
+                    self,
+                    p,
+                    DropdownId::FileExplorerStyle,
+                    match file_explorer_style {
+                        crate::settings::FileExplorerStyle::Native => "Native File Tree".into(),
+                        crate::settings::FileExplorerStyle::DiredSidebar => "Dired Sidebar".into(),
+                    },
+                    vec![
+                        DropdownItem {
+                            value: "native".into(),
+                            label: "Native File Tree".into(),
+                        },
+                        DropdownItem {
+                            value: "dired-sidebar".into(),
+                            label: "Dired Sidebar".into(),
+                        },
+                    ],
+                    false,
+                    168.,
+                    |_, val, cx| {
+                        apply_option_all_windows("file-explorer", OptionValue::Str(val), cx);
+                    },
+                    cx,
+                ),
+            ),
+            setting_row(
+                p,
+                "Sidebar Position",
+                "Which side of the workspace the native file tree explorer docks to",
+                self.is_overridden("file-explorer-position", cx),
+                self.opt_reset_btn(p, "file-explorer-position", cx),
+                dropdown(
+                    self,
+                    p,
+                    DropdownId::FileExplorerPosition,
+                    match file_explorer_position {
+                        crate::settings::FileExplorerPosition::Left => "Left".into(),
+                        crate::settings::FileExplorerPosition::Right => "Right".into(),
+                    },
+                    vec![
+                        DropdownItem {
+                            value: "left".into(),
+                            label: "Left".into(),
+                        },
+                        DropdownItem {
+                            value: "right".into(),
+                            label: "Right".into(),
+                        },
+                    ],
+                    false,
+                    168.,
+                    |_, val, cx| {
+                        apply_option_all_windows(
+                            "file-explorer-position",
+                            OptionValue::Str(val),
+                            cx,
+                        );
+                    },
+                    cx,
+                ),
+            ),
+            self.bool_row(
+                p,
+                "file-explorer-show-hidden",
+                "Show Hidden Files",
+                "Show dotfiles (such as .gitignore and .env) dimmed in the native file explorer",
+                file_explorer_show_hidden,
+                cx,
+            ),
+        ];
+
         div()
             .flex()
             .flex_col()
@@ -329,6 +411,7 @@ impl SettingsWindow {
                     magit_display_row,
                 ],
             ))
+            .child(section_card(p, "FILE EXPLORER", file_explorer_rows))
             .child(section_card(p, "SYSTEM & SERVICES", services_rows))
             .into_any_element()
     }

@@ -48,6 +48,8 @@ actions!(
         ZoomIn,
         ZoomOut,
         ResetZoom,
+        ToggleFileExplorer,
+        RevealInFileExplorer,
         ToggleFullScreen,
         SplitRightAction,
         SplitDownAction,
@@ -117,6 +119,9 @@ fn view_menu() -> Menu {
     Menu {
         name: "View".into(),
         items: vec![
+            MenuItem::action("Toggle File Explorer", ToggleFileExplorer),
+            MenuItem::action("Reveal Active File in Explorer", RevealInFileExplorer),
+            MenuItem::separator(),
             MenuItem::action("Zoom In", ZoomIn),
             MenuItem::action("Zoom Out", ZoomOut),
             MenuItem::action("Reset Zoom", ResetZoom),
@@ -730,6 +735,12 @@ pub fn register_menu_actions(
     });
     cx.on_action::<ResetZoom>(move |_, cx| {
         dispatch_scheme_command(cx, open_window, "global-text-scale-reset");
+    });
+    cx.on_action::<ToggleFileExplorer>(move |_, cx| {
+        dispatch_scheme_command(cx, open_window, "file-explorer-toggle");
+    });
+    cx.on_action::<RevealInFileExplorer>(move |_, cx| {
+        dispatch_scheme_command(cx, open_window, "file-explorer-reveal");
     });
     cx.on_action::<ToggleFullScreen>(|_, cx| {
         cx.defer(|cx| {

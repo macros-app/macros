@@ -1835,6 +1835,10 @@ impl Editor {
             OpenSettings => {
                 crate::settings_window::open_settings_window_async(cx);
             }
+            FileExplorer(cmd) => {
+                self.pending_file_explorer.push(cmd);
+                cx.notify();
+            }
             ReadString {
                 prompt,
                 initial,

@@ -72,9 +72,12 @@ struct Colors {
 /// is the root view GPUI renders, analogous to an Emacs frame containing one
 /// window and the mode line.
 mod context_menu;
+mod file_explorer;
 mod menubar;
 mod panels;
 mod titlebar;
+
+pub use file_explorer::FileExplorerCommand;
 
 pub struct Workspace {
     editor: Entity<Editor>,
@@ -141,14 +144,28 @@ pub struct Workspace {
     /// Monotonic token cancelling pending hover-dismiss timers when the pointer
     /// moves smoothly between a tab pill and its popover.
     tab_popover_seq: u64,
+    /// Native docked GPUI file tree explorer sidebar.
+    file_explorer: file_explorer::FileExplorerState,
+    /// Deferred focus requests queued when explorer commands arrive without a
+    /// `&mut Window` handle (resolved on the very next `render`).
+    pending_focus_explorer: bool,
+    pending_focus_editor: bool,
+    /// Last observed `file-explorer-show-hidden` setting value so toggling it
+    /// in Settings refreshes an open explorer live.
+    last_explorer_show_hidden: Option<bool>,
 }
 
 impl Workspace {
     pub fn new(editor: Entity<Editor>, cx: &mut Context<Self>) -> Self {
         // Re-render the frame (status/mode line, minibuffer) whenever the editor
         // changes, so it reflects status messages, mode state, and theme edits.
-        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        cx.observe(&editor, |this, _, cx| {
+            this.drain_file_explorer_commands(cx);
+            cx.notify();
+        })
+        .detach();
         crate::settings_window::register_editor(&editor, cx);
+        let file_explorer = file_explorer::FileExplorerState::new(cx);
         Self {
             editor,
             update_status: None,
@@ -175,6 +192,10 @@ impl Workspace {
             tab_pill_hovered: None,
             tab_popover_hovered: false,
             tab_popover_seq: 0,
+            file_explorer,
+            pending_focus_explorer: false,
+            pending_focus_editor: false,
+            last_explorer_show_hidden: None,
         }
     }
 
@@ -411,6 +432,23 @@ impl Render for Workspace {
                     cx.notify();
                 },
             ));
+        }
+        if self.pending_focus_explorer {
+            self.pending_focus_explorer = false;
+            window.focus(&self.file_explorer.focus_handle, cx);
+        } else if self.pending_focus_editor {
+            self.pending_focus_editor = false;
+            let focus = self.editor.read(cx).focus_handle.clone();
+            window.focus(&focus, cx);
+        }
+        let show_hidden_setting = cx
+            .global::<crate::settings::Settings>()
+            .file_explorer_show_hidden();
+        if self.last_explorer_show_hidden != Some(show_hidden_setting) {
+            self.last_explorer_show_hidden = Some(show_hidden_setting);
+            if self.file_explorer.open && self.file_explorer.show_hidden_override.is_none() {
+                self.refresh_file_explorer(cx);
+            }
         }
         let window_active = window.is_window_active();
         let settings = cx.global::<crate::settings::Settings>();
@@ -728,20 +766,62 @@ impl Render for Workspace {
             let theme = cx.global::<Theme>();
             theme.color("window-divider", theme.buffer_bevel_outer())
         };
+        let explorer_open = self.file_explorer.open;
+        let explorer_position = cx
+            .global::<crate::settings::Settings>()
+            .file_explorer_position();
+        let explorer_sidebar = explorer_open.then(|| {
+            self.render_file_explorer(
+                colors,
+                font.clone(),
+                window_active,
+                has_docked_bottom,
+                window,
+                cx,
+            )
+        });
         let mut editor_area = div()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
             .font(font.clone())
             .child(self.editor.clone());
         if buffer_bevel {
+            let pl = if explorer_open
+                && explorer_position == crate::settings::FileExplorerPosition::Left
+            {
+                px(0.)
+            } else {
+                px(6.)
+            };
+            let pr = if explorer_open
+                && explorer_position == crate::settings::FileExplorerPosition::Right
+            {
+                px(0.)
+            } else {
+                px(6.)
+            };
             editor_area = editor_area
-                .px(px(6.))
+                .pl(pl)
+                .pr(pr)
                 .pb(px(if has_docked_bottom { 3. } else { 6. }));
-        } else if show_title_bar && !has_classic_menubar {
-            editor_area = editor_area.border_t_1().border_color(flat_top_border);
         }
+
+        let mut main_content = div().flex_1().min_h_0().w_full().flex().flex_row();
+        if !buffer_bevel && show_title_bar && !has_classic_menubar {
+            main_content = main_content.border_t_1().border_color(flat_top_border);
+        }
+        main_content = match (explorer_sidebar, explorer_position) {
+            (Some(sidebar), crate::settings::FileExplorerPosition::Left) => {
+                main_content.child(sidebar).child(editor_area)
+            }
+            (Some(sidebar), crate::settings::FileExplorerPosition::Right) => {
+                main_content.child(editor_area).child(sidebar)
+            }
+            (None, _) => main_content.child(editor_area),
+        };
 
         let mut root = div()
             .flex()
@@ -749,9 +829,13 @@ impl Render for Workspace {
             .size_full()
             .relative()
             .bg(frame_fill)
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _window, cx| {
+                this.explorer_handle_mouse_move(f32::from(ev.position.x), cx);
+            }))
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _ev, _window, cx| {
+                    this.explorer_end_resize();
                     // Cancel any pending `+` or pane split hold timer if the
                     // pointer dragged off the trigger button and released
                     // elsewhere in the window.
@@ -765,6 +849,17 @@ impl Render for Workspace {
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _window, cx| {
                 if this.has_open_app_menu() && ev.keystroke.key == "escape" {
                     this.close_app_menu(cx);
+                    cx.stop_propagation();
+                } else if ev.keystroke.key == "escape"
+                    && this.file_explorer.delete_confirm.is_some()
+                {
+                    this.file_explorer.delete_confirm = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                } else if ev.keystroke.key == "escape" && this.file_explorer.context_menu.is_some()
+                {
+                    this.file_explorer.context_menu = None;
+                    cx.notify();
                     cx.stop_propagation();
                 } else if ev.keystroke.key == "escape"
                     && this.editor.read(cx).close_confirm_sheet_view().is_some()
@@ -782,7 +877,7 @@ impl Render for Workspace {
             }))
             .when(show_title_bar, |root| root.child(title_bar))
             .when_some(classic_menubar, |root, bar| root.child(bar))
-            .child(editor_area)
+            .child(main_content)
             .when_some(bottom, |root, bottom| {
                 if is_floating_modal {
                     // Float Helm & Transient directly over the editor so the
@@ -801,21 +896,39 @@ impl Render for Workspace {
                     root.child(div().w_full().font(font.clone()).child(bottom))
                 }
             });
+        let top_sheet_offset = if show_title_bar {
+            TITLE_BAR_HEIGHT
+        } else {
+            px(0.)
+        } + if has_classic_menubar {
+            menubar::CLASSIC_MENUBAR_HEIGHT
+        } else {
+            px(0.)
+        } + px(10.);
         // Top close-confirmation sheet takes highest priority over menus so the
         // user can't miss an unsaved-changes guard.
         if let Some(sheet) = close_confirm {
-            let top_offset = if show_title_bar {
-                TITLE_BAR_HEIGHT
-            } else {
-                px(0.)
-            } + if has_classic_menubar {
-                menubar::CLASSIC_MENUBAR_HEIGHT
-            } else {
-                px(0.)
-            } + px(10.);
             root = root
                 .child(self.render_close_confirm_backdrop(cx))
-                .child(self.render_close_confirm_sheet(sheet, top_offset, colors, font, cx));
+                .child(self.render_close_confirm_sheet(sheet, top_sheet_offset, colors, font, cx));
+        } else if let Some(confirm) = self.file_explorer.delete_confirm.clone() {
+            root = root.child(self.render_explorer_delete_confirm(
+                &confirm,
+                top_sheet_offset,
+                colors,
+                font,
+                cx,
+            ));
+        } else if let Some(exp_menu) = self.file_explorer.context_menu.clone() {
+            root = root
+                .child(self.render_explorer_context_menu_backdrop(cx))
+                .child(self.render_explorer_context_menu(
+                    &exp_menu,
+                    window.viewport_size(),
+                    colors,
+                    font,
+                    cx,
+                ));
         } else if let Some(menu) = &context_menu {
             root = root
                 .child(self.render_context_menu_backdrop(cx))

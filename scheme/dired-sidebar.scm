@@ -525,16 +525,42 @@
 (set-option "cursor-visible:dired-sidebar-mode" "false")
 (set-option "word-wrap:dired-sidebar-mode" "false")
 
+;; Dispatchers respecting the `file-explorer` option ("native" default, or
+;; "dired-sidebar" for the classic dired buffer sidebar).
+(define (file-explorer--use-dired?)
+  (let ((v (get-option "file-explorer")))
+    (and (string? v)
+         (or (equal? v "dired-sidebar") (equal? v "dired")))))
+
+(define (file-explorer)
+  (if (file-explorer--use-dired?)
+      (dired-sidebar)
+      (file-explorer-focus-native)))
+
+(define (file-explorer-toggle)
+  (if (file-explorer--use-dired?)
+      (dired-sidebar-toggle)
+      (file-explorer-toggle-native)))
+
+(define (file-explorer-reveal)
+  (if (file-explorer--use-dired?)
+      (dired-sidebar)
+      (file-explorer-reveal-native)))
+
 ;; Open / focus the sidebar: Emacs C-x C-d (pairs with C-x d, works in Org,
-;; Grid, and terminals), legacy C-c t, plus Zed/VS Code Cmd+Shift+E /
-;; Ctrl+Shift+E.
+;; Grid, and terminals) and legacy C-c t always invoke dired-sidebar, while
+;; Zed/VS Code Cmd+Shift+E / Ctrl+Shift+E and Cmd+B / Ctrl+Shift+B dispatch
+;; based on the `file-explorer` option.
 (define-key "fundamental" "ctrl-x ctrl-d" 'dired-sidebar)
 (define-key "fundamental" "ctrl-c t" 'dired-sidebar)
-(define-key "fundamental" "shift-cmd-e" 'dired-sidebar)
-(define-key "fundamental" "ctrl-shift-e" 'dired-sidebar)
+(define-key "fundamental" "shift-cmd-e" 'file-explorer)
+(define-key "fundamental" "ctrl-shift-e" 'file-explorer)
 ;; Toggle sidebar visibility: macOS Cmd+B (Zed/VS Code) and Ctrl+Shift+B
 ;; (since C-b is backward-char on Windows/Linux).
-(define-key "fundamental" "cmd-b" 'dired-sidebar-toggle)
-(define-key "fundamental" "ctrl-shift-b" 'dired-sidebar-toggle)
+(define-key "fundamental" "cmd-b" 'file-explorer-toggle)
+(define-key "fundamental" "ctrl-shift-b" 'file-explorer-toggle)
 (register-command 'dired-sidebar)
 (register-command 'dired-sidebar-toggle)
+(register-command 'file-explorer)
+(register-command 'file-explorer-toggle)
+(register-command 'file-explorer-reveal)
