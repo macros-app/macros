@@ -239,10 +239,15 @@ impl Editor {
     }
 
     /// ID of the currently active workspace tab group, if any.
-    pub(in crate::editor) fn active_tab_group_id(&self) -> Option<u64> {
+    pub(crate) fn active_tab_group_id(&self) -> Option<u64> {
         self.workspace_tabs
             .get(self.active_workspace_idx)
             .map(|w| w.id)
+    }
+
+    /// Whether the currently active workspace tab belongs to the local host.
+    pub(crate) fn active_workspace_is_local(&self) -> bool {
+        self.active_workspace_host().is_local()
     }
 
     /// Host domain of the currently active workspace tab.

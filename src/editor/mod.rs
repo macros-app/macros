@@ -2284,15 +2284,29 @@ impl Editor {
         self.active.path.clone()
     }
 
-    /// Active file's directory (or the editor's startup cwd if fileless).
-    pub(crate) fn active_file_or_cwd(&self) -> PathBuf {
-        self.active
-            .path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf)
-            .or_else(|| self.active_terminal_cwd())
-            .unwrap_or_else(|| PathBuf::from(&self.process_cwd))
+    /// Active tab group's local directory for the native file explorer, along
+    /// with whether it came from a live terminal (`true`). Matches tab-group
+    /// terminal directory resolution: checks the focused buffer first, then
+    /// sibling panes in the active tab group, falling back to `process_cwd`.
+    pub(crate) fn active_explorer_directory_source(&self) -> (PathBuf, bool) {
+        self.active_tab_group_directory_source()
+            .unwrap_or_else(|| (PathBuf::from(&self.process_cwd), false))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_terminal_for_test(
+        &mut self,
+        id: u64,
+        term: crate::terminal::Terminal,
+        name: &str,
+    ) {
+        self.terminals.insert(id, term);
+        self.switch_to_doc(make_special_document(name.to_string(), "term", ""));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn split_empty_pane_for_test(&mut self, cx: &mut Context<Self>) {
+        self.new_window_buffer(panes::SplitAxis::Horizontal, cx);
     }
 
     /// Open a file chosen in the native file tree explorer (optionally in a

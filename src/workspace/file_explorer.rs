@@ -232,6 +232,8 @@ pub(super) struct FileExplorerState {
     pub context_menu: Option<ExplorerContextMenu>,
     pub delete_confirm: Option<ExplorerDeleteConfirm>,
     pub status_error: Option<String>,
+    /// Active tab-group ID when the explorer root was last synced or set.
+    last_tab_group_id: Option<u64>,
     refresh_seq: u64,
     watcher: Option<Debouncer<notify_debouncer_mini::notify::RecommendedWatcher>>,
     watcher_task: Option<gpui::Task<()>>,
@@ -261,6 +263,7 @@ impl FileExplorerState {
             context_menu: None,
             delete_confirm: None,
             status_error: None,
+            last_tab_group_id: None,
             refresh_seq: 0,
             watcher: None,
             watcher_task: None,
@@ -683,10 +686,67 @@ impl Workspace {
         }
     }
 
-    /// Resolve the best project root from the active buffer (or editor cwd).
+    /// Resolve the default explorer root for the active tab group:
+    /// - When the active tab group's directory comes from a live terminal
+    ///   (focused or sibling pane), preserve that terminal's exact CWD so the
+    ///   explorer matches what a terminal in the tab group opens to by default.
+    /// - When it comes from a local file (or falls back to startup cwd), walk
+    ///   up to the enclosing project root (falling back to the directory itself).
     fn default_explorer_root(&self, cx: &Context<Self>) -> PathBuf {
-        let active_dir = self.editor.read(cx).active_file_or_cwd();
-        discover_project_root(&active_dir)
+        let (dir, is_terminal) = self.editor.read(cx).active_explorer_directory_source();
+        if is_terminal {
+            std::fs::canonicalize(&dir).unwrap_or(dir)
+        } else {
+            discover_project_root(&dir)
+        }
+    }
+
+    /// Re-root the open file explorer to `root`, resetting stale tree state when
+    /// switching to a different root directory, and expanding/selecting the
+    /// active local file if it lives under `root`.
+    fn apply_explorer_root_for_active_tab(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        let root_changed = self.file_explorer.root != root;
+        if root_changed {
+            self.file_explorer.root = root.clone();
+            self.file_explorer.expanded.clear();
+            self.file_explorer.selected = None;
+            self.file_explorer.inline_edit = None;
+            self.file_explorer.context_menu = None;
+            self.file_explorer.delete_confirm = None;
+            self.file_explorer.filter.clear();
+            self.file_explorer.filter_active = false;
+            self.file_explorer.status_error = None;
+        }
+        if let Some(active_file) = self.editor.read(cx).active_file_path() {
+            let canonical = std::fs::canonicalize(&active_file).unwrap_or(active_file);
+            if canonical.starts_with(&root) {
+                for anc in ancestor_dirs_between(&root, &canonical) {
+                    self.file_explorer.expanded.insert(anc);
+                }
+                self.file_explorer.selected = Some(canonical);
+            }
+        }
+    }
+
+    /// Keep an open file explorer aligned with the newly selected local tab
+    /// group's directory when the user switches workspace tab groups.
+    pub(super) fn sync_file_explorer_to_tab_group(&mut self, cx: &mut Context<Self>) {
+        if !self.file_explorer.open {
+            return;
+        }
+        let current_tab_group_id = self.editor.read(cx).active_tab_group_id();
+        if current_tab_group_id == self.file_explorer.last_tab_group_id {
+            return;
+        }
+        self.file_explorer.last_tab_group_id = current_tab_group_id;
+        if !self.editor.read(cx).active_workspace_is_local() {
+            return;
+        }
+        let root = self.default_explorer_root(cx);
+        if root != self.file_explorer.root {
+            self.apply_explorer_root_for_active_tab(root, cx);
+            self.refresh_file_explorer(cx);
+        }
     }
 
     /// Toggle the native file explorer sidebar open or closed.
@@ -707,15 +767,9 @@ impl Workspace {
         let was_open = self.file_explorer.open;
         if !was_open {
             let root = self.default_explorer_root(cx);
-            self.file_explorer.root = root.clone();
+            self.file_explorer.last_tab_group_id = self.editor.read(cx).active_tab_group_id();
             self.file_explorer.open = true;
-            if let Some(active_file) = self.editor.read(cx).active_file_path() {
-                for anc in ancestor_dirs_between(&root, &active_file) {
-                    self.file_explorer.expanded.insert(anc);
-                }
-                let canonical = std::fs::canonicalize(&active_file).unwrap_or(active_file);
-                self.file_explorer.selected = Some(canonical);
-            }
+            self.apply_explorer_root_for_active_tab(root, cx);
             self.refresh_file_explorer(cx);
         }
         if let Some(win) = window {
@@ -734,6 +788,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let canonical = std::fs::canonicalize(&root).unwrap_or(root);
+        self.file_explorer.last_tab_group_id = self.editor.read(cx).active_tab_group_id();
         if self.file_explorer.root != canonical {
             self.file_explorer.root = canonical;
             self.file_explorer.expanded.clear();
@@ -767,6 +822,7 @@ impl Workspace {
             } else {
                 discover_project_root(&canonical_file)
             };
+        self.file_explorer.last_tab_group_id = self.editor.read(cx).active_tab_group_id();
         self.file_explorer.root = root.clone();
         self.file_explorer.open = true;
         for anc in ancestor_dirs_between(&root, &canonical_file) {
@@ -3093,5 +3149,140 @@ mod tests {
         assert!(ws.read_with(vcx, |w, _| !w.file_explorer.open));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn native_file_explorer_follows_tab_group_terminal_dir_and_tab_switches(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        crate::editor::test_context(cx);
+        let root =
+            std::env::temp_dir().join(format!("macros-explorer-tabdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo_a = root.join("repo-a");
+        let sub_a = repo_a.join("crates/sub");
+        let dir_b = root.join("dir-b");
+        let dir_custom = root.join("custom");
+        std::fs::create_dir_all(repo_a.join(".git")).unwrap();
+        std::fs::write(repo_a.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_custom).unwrap();
+        let file_a = sub_a.join("lib.rs");
+        std::fs::write(&file_a, "pub fn a() {}\n").unwrap();
+        std::fs::write(dir_b.join("b.txt"), "b\n").unwrap();
+        std::fs::write(dir_custom.join("c.txt"), "c\n").unwrap();
+
+        let canon_repo_a = std::fs::canonicalize(&repo_a).unwrap();
+        let canon_sub_a = std::fs::canonicalize(&sub_a).unwrap();
+        let canon_dir_b = std::fs::canonicalize(&dir_b).unwrap();
+        let canon_custom = std::fs::canonicalize(&dir_custom).unwrap();
+        let canon_file_a = std::fs::canonicalize(&file_a).unwrap();
+
+        let (ws, vcx) = cx.add_window_view(|_, cx| {
+            let editor = cx.new(crate::editor::Editor::new);
+            Workspace::new(editor, cx)
+        });
+
+        // 1. Focused terminal inside `repo-a/crates/sub`: opening the explorer
+        //    opens directly to `repo-a/crates/sub` (exact terminal CWD).
+        let (ws1_id, ws2_id) = ws.update(vcx, |w, cx| {
+            let ws1 = w.editor.update(cx, |e, _| {
+                let term1 = crate::terminal::Terminal::new_for_test(
+                    101,
+                    "*term-a*".into(),
+                    80,
+                    24,
+                    Some(sub_a.clone()),
+                );
+                e.insert_terminal_for_test(101, term1, "*term-a*");
+                e.active_tab_group_id().unwrap()
+            });
+            w.open_and_focus_file_explorer(None, cx);
+            assert_eq!(w.file_explorer.root, canon_sub_a);
+            w.close_file_explorer(None, cx);
+
+            // Split a fileless pane next to the terminal and focus it, then add
+            // Tab Group 2 with a terminal in `dir-b` and switch back to Tab Group 1.
+            let ws2 = w.editor.update(cx, |e, cx| {
+                e.split_empty_pane_for_test(cx);
+                e.new_workspace_tab(cx);
+                let term2 = crate::terminal::Terminal::new_for_test(
+                    102,
+                    "*term-b*".into(),
+                    80,
+                    24,
+                    Some(dir_b.clone()),
+                );
+                e.insert_terminal_for_test(102, term2, "*term-b*");
+                let ws2 = e.active_tab_group_id().unwrap();
+                e.switch_workspace_tab(ws1, cx);
+                ws2
+            });
+            w.open_and_focus_file_explorer(None, cx);
+            (ws1, ws2)
+        });
+        vcx.run_until_parked();
+
+        // Opening while focused on the fileless pane in Tab Group 1 inherits
+        // the sibling terminal's exact directory (`repo-a/crates/sub`).
+        let root_after_open = ws.read_with(vcx, |w, _| w.file_explorer.root.clone());
+        assert_eq!(root_after_open, canon_sub_a);
+
+        // 2. Switching to Tab Group 2 while the explorer is open automatically
+        //    syncs the explorer root to `dir-b` and refreshes its entries.
+        ws.update(vcx, |w, cx| {
+            w.editor
+                .update(cx, |e, cx| e.switch_workspace_tab(ws2_id, cx));
+        });
+        vcx.run_until_parked();
+        ws.read_with(vcx, |w, _| {
+            assert_eq!(w.file_explorer.root, canon_dir_b);
+            assert!(w.file_explorer.entries.iter().any(|e| e.name == "b.txt"));
+        });
+
+        // 3. Explicit `open_file_explorer_at(custom)` stays pinned while in the
+        //    same tab group, even when editor notifications fire.
+        ws.update(vcx, |w, cx| {
+            w.open_file_explorer_at(dir_custom.clone(), None, cx);
+            w.editor.update(cx, |_, cx| cx.notify());
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            ws.read_with(vcx, |w, _| w.file_explorer.root.clone()),
+            canon_custom
+        );
+
+        // 4. Switching back to Tab Group 1 re-syncs to Tab Group 1; focusing a
+        //    local file inside `repo-a/crates/sub/lib.rs` and reopening resolves
+        //    the enclosing project root (`repo-a`) and selects `lib.rs`.
+        ws.update(vcx, |w, cx| {
+            w.editor.update(cx, |e, cx| {
+                e.switch_workspace_tab(ws1_id, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            ws.read_with(vcx, |w, _| w.file_explorer.root.clone()),
+            canon_sub_a
+        );
+
+        ws.update(vcx, |w, cx| {
+            w.close_file_explorer(None, cx);
+            w.editor.update(cx, |e, cx| {
+                e.open_file_from_explorer(&file_a.to_string_lossy(), false, cx);
+            });
+        });
+        vcx.run_until_parked();
+        ws.update(vcx, |w, cx| {
+            w.open_and_focus_file_explorer(None, cx);
+        });
+        vcx.run_until_parked();
+        ws.read_with(vcx, |w, _| {
+            assert_eq!(w.file_explorer.root, canon_repo_a);
+            assert_eq!(w.file_explorer.selected, Some(canon_file_a));
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

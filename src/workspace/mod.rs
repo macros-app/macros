@@ -161,6 +161,7 @@ impl Workspace {
         // changes, so it reflects status messages, mode state, and theme edits.
         cx.observe(&editor, |this, _, cx| {
             this.drain_file_explorer_commands(cx);
+            this.sync_file_explorer_to_tab_group(cx);
             cx.notify();
         })
         .detach();
