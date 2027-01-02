@@ -656,9 +656,39 @@ impl Editor {
         result
     }
 
+    /// If any non-sidebar pane in the active tab group already displays a buffer
+    /// visiting `identity`, return that pane's ID (preferring `selected_pane`
+    /// when `!exclude_selected`).
+    pub(in crate::editor) fn pane_visiting_in_current_tab_group(
+        &self,
+        identity: &std::path::Path,
+        exclude_selected: bool,
+    ) -> Option<usize> {
+        let visits_non_sidebar = |pane: &Pane| -> bool {
+            self.doc_by_name(&pane.buffer).is_some_and(|doc| {
+                !is_dired_file_tree_doc(doc)
+                    && doc
+                        .path
+                        .as_deref()
+                        .is_some_and(|p| super::buffers::file_identity(p) == identity)
+            })
+        };
+        if !exclude_selected
+            && let Some(sel) = self.pane(self.selected_pane)
+            && visits_non_sidebar(sel)
+        {
+            return Some(sel.id);
+        }
+        self.layout.leaves().into_iter().find(|&id| {
+            (!exclude_selected || id != self.selected_pane)
+                && self.pane(id).is_some_and(visits_non_sidebar)
+        })
+    }
+
     /// Run `f` with `pane_id` selected inside `tab_group_id` (without switching
-    /// the active tab group if `tab_group_id` is currently inactive). Used by
-    /// async file-open callbacks initiated for a specific tab group/pane.
+    /// the active tab group if `tab_group_id` is currently inactive, and without
+    /// letting the callback shift to another tab group). Used by async file-open
+    /// callbacks initiated for a specific tab group/pane.
     pub(in crate::editor) fn with_target_tab_group_and_pane(
         &mut self,
         tab_group_id: u64,
@@ -667,10 +697,12 @@ impl Editor {
         f: impl FnOnce(&mut Self, &mut Context<Self>),
     ) {
         let _ = self.with_target_tab_group(Some(tab_group_id), cx, |editor, cx| {
+            let saved_suppress = std::mem::replace(&mut editor.suppress_tab_group_shift, true);
             if editor.layout.contains(pane_id) && editor.pane(pane_id).is_some() {
                 editor.select_pane(pane_id, cx);
             }
             f(editor, cx);
+            editor.suppress_tab_group_shift = saved_suppress;
             Ok(())
         });
     }
@@ -951,7 +983,7 @@ impl Editor {
     /// Prepare a fresh workspace tab (or reuse the active workspace tab in
     /// place when it holds only non-primary special buffers) with pane 0 marked
     /// ephemeral and ready to receive a new buffer.
-    fn prepare_new_workspace_tab(&mut self) {
+    pub(in crate::editor) fn prepare_new_workspace_tab(&mut self) {
         self.context_menu = None;
         self.buffer_switcher_fold_menu();
         let active_is_remote = self.active_workspace_host().is_remote();

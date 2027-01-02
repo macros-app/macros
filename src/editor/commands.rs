@@ -557,6 +557,7 @@ impl Editor {
         match command {
             FindFile => self.find_file_prompt(cx),
             OpenFile(path) => self.find_file(&path, cx),
+            OpenFileFromExplorer(path) => self.open_file_from_explorer(&path, false, cx),
             SwitchBuffer => {
                 self.open_minibuffer(
                     "Switch to buffer: ",

@@ -144,7 +144,10 @@
 ;; --- commands ---------------------------------------------------------------
 (define (dired-visit)
   (let ((p (dired-at-point)))
-    (when p (if (ends-with? p "/") (dired-in p) (open-file p)))))
+    (when p
+      (if (ends-with? p "/")
+          (dired-in p)
+          (open-file-from-explorer p)))))
 ;; At a root ("/" or a remote "/ssh:host:/") there is no parent
 ;; (parent-directory returns ""): stay put.
 (define (dired-up)

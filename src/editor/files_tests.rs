@@ -407,6 +407,179 @@ fn dired_sidebar_opens_files_in_previously_focused_pane(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn file_explorers_open_files_as_primary_in_new_tab_group(cx: &mut TestAppContext) {
+    let (ed, dir) = setup(cx);
+    let alpha = dir.join("alpha.txt");
+    let beta = dir.join("beta.txt");
+    let gamma = dir.join("gamma.txt");
+    let delta = dir.join("delta.txt");
+    let epsilon = dir.join("epsilon.txt");
+    std::fs::write(&alpha, "alpha\n").unwrap();
+    std::fs::write(&beta, "beta\n").unwrap();
+    std::fs::write(&gamma, "gamma\n").unwrap();
+    std::fs::write(&delta, "delta\n").unwrap();
+    std::fs::write(&epsilon, "epsilon\n").unwrap();
+
+    // Start in a sole untouched empty `[No Name]` tab group.
+    ed.update(cx, |e, cx| {
+        e.new_empty_buffer(cx);
+    });
+    settle(&ed, cx);
+    let ws1_id = ed.read_with(cx, |e, _| {
+        assert_eq!(e.workspace_tabs.len(), 1);
+        assert_eq!(e.active.name, "[No Name]");
+        e.active_tab_group_id().unwrap()
+    });
+
+    // 1. Native file explorer: opening `alpha.txt` while on a sole untouched
+    //    empty `[No Name]` tab reuses Tab Group 1 in place (dropping `[No Name]`)
+    //    as a Primary buffer.
+    ed.update(cx, |e, cx| {
+        e.open_file_from_explorer(&alpha.to_string_lossy(), false, cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.active_tab_group_id(), Some(ws1_id));
+        assert_eq!(e.workspace_tabs.len(), 1);
+        assert_eq!(e.layout.leaves().len(), 1);
+        assert_eq!(e.active.name, "alpha.txt");
+        assert_eq!(
+            super::titlebar_menu::doc_tab_tier(&e.active),
+            super::titlebar_menu::BufferTabTier::Primary
+        );
+        assert!(
+            !e.has_buffer("[No Name]"),
+            "untouched empty [No Name] seed should be dropped when replaced"
+        );
+    });
+
+    // 2. Native file explorer: opening `beta.txt` opens it in a NEW tab group
+    //    of its own (Tab Group 2), leaving Tab Group 1 (`alpha.txt`) untouched.
+    ed.update(cx, |e, cx| {
+        e.open_file_from_explorer(&beta.to_string_lossy(), false, cx);
+    });
+    settle(&ed, cx);
+    let ws2_id = ed.read_with(cx, |e, _| {
+        assert_eq!(e.workspace_tabs.len(), 2);
+        let ws2 = e.active_tab_group_id().unwrap();
+        assert_ne!(ws2, ws1_id);
+        assert_eq!(e.layout.leaves().len(), 1);
+        assert_eq!(e.active.name, "beta.txt");
+        assert_eq!(
+            super::titlebar_menu::doc_tab_tier(&e.active),
+            super::titlebar_menu::BufferTabTier::Primary
+        );
+        ws2
+    });
+
+    // 3. Re-opening `beta.txt` (e.g. second click of a double-click) is
+    //    idempotent and never creates a duplicate tab group.
+    ed.update(cx, |e, cx| {
+        e.open_file_from_explorer(&beta.to_string_lossy(), false, cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.workspace_tabs.len(), 2);
+        assert_eq!(e.active_tab_group_id(), Some(ws2_id));
+        assert_eq!(e.active.name, "beta.txt");
+    });
+
+    // 4. Re-opening `alpha.txt` (already open in Tab Group 1) switches to
+    //    Tab Group 1 instead of spawning a duplicate tab group.
+    ed.update(cx, |e, cx| {
+        e.open_file_from_explorer(&alpha.to_string_lossy(), false, cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.workspace_tabs.len(), 2);
+        assert_eq!(e.active_tab_group_id(), Some(ws1_id));
+        assert_eq!(e.active.name, "alpha.txt");
+    });
+
+    // 5. Explicit `split_right = true` ("Open in Split Right") still splits to
+    //    the right inside the CURRENT tab group rather than creating a new one.
+    ed.update(cx, |e, cx| {
+        e.open_file_from_explorer(&epsilon.to_string_lossy(), true, cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.workspace_tabs.len(), 2);
+        assert_eq!(e.active_tab_group_id(), Some(ws1_id));
+        let leaves = e.layout.leaves();
+        assert_eq!(leaves.len(), 2);
+        assert_eq!(e.pane(leaves[0]).unwrap().buffer, "alpha.txt");
+        assert_eq!(e.pane(leaves[1]).unwrap().buffer, "epsilon.txt");
+        assert_eq!(e.selected_pane, leaves[1]);
+        assert_eq!(e.active.name, "epsilon.txt");
+    });
+
+    // 6. Dired sidebar (`OpenFileFromExplorer`): opening `gamma.txt` from
+    //    `*dired-sidebar*` opens `gamma.txt` as a Primary buffer in a NEW tab
+    //    group of its own (Tab Group 3), leaving Tab Group 1's sidebar intact.
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking("(dired-sidebar)", cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.active_tab_group_id(), Some(ws1_id));
+        assert_eq!(e.active.name, "*dired-sidebar*");
+    });
+    run(
+        &ed,
+        cx,
+        EditorCommand::OpenFileFromExplorer(gamma.to_string_lossy().into()),
+    );
+    let ws3_id = ed.read_with(cx, |e, _| {
+        assert_eq!(
+            e.workspace_tabs.len(),
+            3,
+            "dired-sidebar must open file in a new tab group of its own"
+        );
+        let ws3 = e.active_tab_group_id().unwrap();
+        assert_ne!(ws3, ws1_id);
+        assert_ne!(ws3, ws2_id);
+        assert_eq!(e.layout.leaves().len(), 1);
+        assert_eq!(e.active.name, "gamma.txt");
+        assert_eq!(
+            super::titlebar_menu::doc_tab_tier(&e.active),
+            super::titlebar_menu::BufferTabTier::Primary
+        );
+        ws3
+    });
+
+    // 7. Flat `*dired*` (`OpenFileFromExplorer`): opening `delta.txt` from
+    //    `*dired*` opens `delta.txt` as a Primary buffer in a NEW tab group of
+    //    its own (Tab Group 4), leaving `*dired*` in Tab Group 3.
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking(&format!(r#"(dired-in "{}")"#, dir.display()), cx);
+    });
+    settle(&ed, cx);
+    run(
+        &ed,
+        cx,
+        EditorCommand::OpenFileFromExplorer(delta.to_string_lossy().into()),
+    );
+    ed.read_with(cx, |e, _| {
+        assert_eq!(
+            e.workspace_tabs.len(),
+            4,
+            "flat dired must open file in a new tab group of its own"
+        );
+        let ws4 = e.active_tab_group_id().unwrap();
+        assert_ne!(ws4, ws3_id);
+        assert_eq!(e.layout.leaves().len(), 1);
+        assert_eq!(e.active.name, "delta.txt");
+        assert_eq!(
+            super::titlebar_menu::doc_tab_tier(&e.active),
+            super::titlebar_menu::BufferTabTier::Primary
+        );
+        assert!(!e.workspace_tabs[e.active_workspace_idx].show_non_primary);
+    });
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[gpui::test]
 fn the_first_save_of_a_session_keeps_a_backup(cx: &mut TestAppContext) {
     let (ed, dir) = setup(cx);
     let backups = dir.join("backups");

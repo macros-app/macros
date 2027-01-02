@@ -455,7 +455,15 @@ impl Editor {
     /// currently selected pane rather than shifting to another tab group
     /// (used by `find-file-other-window`, `C-x 4 f`).
     pub(super) fn find_file_in_current_pane(&mut self, input: &str, cx: &mut Context<Self>) {
-        self.find_file_ex(input, false, None, cx);
+        let target = self
+            .active_workspace_host()
+            .is_local()
+            .then(|| {
+                self.active_tab_group_id()
+                    .map(|id| (id, self.selected_pane))
+            })
+            .flatten();
+        self.find_file_ex(input, false, target, cx);
     }
 
     /// Like [`Self::find_file_in_current_pane`], pinning any asynchronous read
@@ -661,6 +669,47 @@ impl Editor {
         self.switch_to_visiting_ex(identity, !self.suppress_tab_group_shift, cx)
     }
 
+    /// Whether `doc` is an untouched empty `[No Name]` placeholder buffer that
+    /// can be discarded when replaced by a real file.
+    pub(in crate::editor) fn is_untouched_empty_no_name(doc: &Document) -> bool {
+        doc.path.is_none()
+            && doc.special.is_none()
+            && doc.remote.is_none()
+            && !doc.modified
+            && doc.buffer.len() == 0
+            && (doc.name == "[No Name]" || doc.name.starts_with("[No Name]<"))
+    }
+
+    /// Drop an untouched empty `[No Name]` buffer left behind in `inactive`
+    /// after replacing it with a real file, provided no pane still displays it.
+    pub(in crate::editor) fn drop_unused_empty_no_name(&mut self, prev_name: Option<String>) {
+        let Some(prev_name) = prev_name else {
+            return;
+        };
+        if self.active.name == prev_name || self.buffer_in_any_other_pane(None, &prev_name) {
+            return;
+        }
+        if let Some(idx) = self.inactive_index(&prev_name)
+            && Self::is_untouched_empty_no_name(&self.inactive[idx])
+        {
+            let removed = self.inactive.remove(idx);
+            self.forget_pane_history(&prev_name);
+            self.multiplexer_host_on_buffer_removed(removed.id);
+            self.sync_buffers();
+        }
+    }
+
+    /// Clear `show_non_primary` on the active local workspace tab once a
+    /// `Primary` buffer becomes active in it.
+    pub(in crate::editor) fn clear_non_primary_if_active_primary(&mut self) {
+        if self.active_workspace_host().is_local()
+            && super::titlebar_menu::doc_tab_tier(&self.active)
+                == super::titlebar_menu::BufferTabTier::Primary
+        {
+            self.workspace_tabs[self.active_workspace_idx].show_non_primary = false;
+        }
+    }
+
     fn switch_to_visiting_ex(
         &mut self,
         identity: &Path,
@@ -670,6 +719,7 @@ impl Editor {
         let visits = |doc: &Document| visits_identity(doc, identity);
         if visits(&self.active) {
             self.clear_pane_ephemeral(self.selected_pane);
+            self.clear_non_primary_if_active_primary();
             self.echo(format!("Already in {}", self.active.name), cx);
             return true;
         }
@@ -689,17 +739,23 @@ impl Editor {
                     if pane_id != self.selected_pane {
                         self.select_pane(pane_id, cx);
                     }
+                    self.clear_non_primary_if_active_primary();
                     self.echo(format!("Switched to {}", self.active.name), cx);
                     return true;
                 }
                 if self.active.name == name {
+                    self.clear_non_primary_if_active_primary();
                     self.echo(format!("Switched to {}", self.active.name), cx);
                     return true;
                 }
             }
+            let prev_empty =
+                Self::is_untouched_empty_no_name(&self.active).then(|| self.active.name.clone());
             if let Some(idx) = self.inactive_index(&name) {
                 self.activate(idx, true, cx);
             }
+            self.clear_non_primary_if_active_primary();
+            self.drop_unused_empty_no_name(prev_empty);
             self.echo(format!("Switched to {}", self.active.name), cx);
             return true;
         }
@@ -744,8 +800,12 @@ impl Editor {
         let name = self.unique_buffer_name(&name, &path);
         // A file we can't write opens read-only, as in Emacs.
         let read_only = path.exists() && !crate::save::writable(&path);
+        let prev_empty =
+            Self::is_untouched_empty_no_name(&self.active).then(|| self.active.name.clone());
         self.switch_to_doc(make_document(name.clone(), Some(path.clone()), &contents));
         self.active.read_only = read_only;
+        self.clear_non_primary_if_active_primary();
+        self.drop_unused_empty_no_name(prev_empty);
         self.parse_full();
         self.move_to(0, cx);
         if let Some(goto) = goto {

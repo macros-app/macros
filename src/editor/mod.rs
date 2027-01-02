@@ -2309,18 +2309,154 @@ impl Editor {
         self.new_window_buffer(panes::SplitAxis::Horizontal, cx);
     }
 
-    /// Open a file chosen in the native file tree explorer (optionally in a
-    /// new right split).
+    /// Open a file chosen in a file explorer (native file tree, `dired-sidebar`,
+    /// or flat `*dired*`) as a primary buffer in a new tab group of its own.
+    ///
+    /// - When `split_right` is `true` (explicit "Open in Split Right" in the
+    ///   native file explorer), opens the file in a new horizontal split pane
+    ///   to the right inside the current tab group instead.
+    /// - When `split_right` is `false` (ordinary open):
+    ///   - If the file is already displayed in a pane of the current tab group
+    ///     or another tab group, focuses that existing pane/tab group rather
+    ///     than creating duplicate tab groups (also keeping double-clicks
+    ///     idempotent).
+    ///   - If the file is already being read asynchronously, waits for the
+    ///     in-flight open instead of spawning an empty extra tab group.
+    ///   - Otherwise opens the file in a fresh local workspace tab group of its
+    ///     own (reusing the current tab group in place only when it holds a
+    ///     sole untouched empty `[No Name]` buffer or non-visible placeholder).
     pub(crate) fn open_file_from_explorer(
         &mut self,
         path: &str,
         split_right: bool,
         cx: &mut Context<Self>,
     ) {
-        if split_right {
-            self.split_window(panes::SplitAxis::Horizontal, cx);
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
         }
-        self.find_file_in_current_pane(path, cx);
+        let expanded = PathBuf::from(expand_path(trimmed));
+        if expanded.as_os_str().is_empty() {
+            return;
+        }
+        let canonical = crate::remote::canonical(&expanded).unwrap_or(expanded);
+        let is_local_path = crate::remote::parse_path(&canonical).is_none();
+        let identity = buffers::file_identity(&canonical);
+
+        let is_sidebar_pane = |ed: &Self, id: usize| -> bool {
+            ed.pane(id)
+                .and_then(|p| ed.doc(&p.buffer))
+                .is_some_and(panes::is_dired_file_tree_doc)
+        };
+
+        if split_right {
+            // Explicit "Open in Split Right": open in a right split of the
+            // current local tab group.
+            if is_local_path && self.active_workspace_host().is_remote() {
+                self.ensure_local_workspace(cx);
+            }
+            if is_sidebar_pane(self, self.selected_pane) {
+                let leaves = self.layout.leaves();
+                if let Some(editing_pane) = self
+                    .last_pane
+                    .filter(|&id| {
+                        id != self.selected_pane
+                            && leaves.contains(&id)
+                            && !is_sidebar_pane(self, id)
+                    })
+                    .or_else(|| {
+                        leaves
+                            .iter()
+                            .copied()
+                            .find(|&id| id != self.selected_pane && !is_sidebar_pane(self, id))
+                    })
+                {
+                    self.select_pane(editing_pane, cx);
+                }
+            }
+            let new_id = self.next_pane_id;
+            self.split_window_ratio_local(panes::SplitAxis::Horizontal, 0.5, cx);
+            self.mark_pane_ephemeral(new_id);
+            self.select_pane(new_id, cx);
+            let target = self
+                .active_workspace_host()
+                .is_local()
+                .then(|| self.active_tab_group_id().map(|id| (id, new_id)))
+                .flatten();
+            self.find_file_in_target_pane(trimmed, target, cx);
+            return;
+        }
+
+        // Ordinary open: if the file is already displayed in a non-sidebar pane
+        // of the current tab group, focus it instead of creating a duplicate tab group.
+        if let Some(pane_id) = self.pane_visiting_in_current_tab_group(&identity, false) {
+            let already_selected = pane_id == self.selected_pane;
+            if !already_selected {
+                self.select_pane(pane_id, cx);
+            }
+            self.clear_pane_ephemeral(pane_id);
+            self.clear_non_primary_if_active_primary();
+            let msg = if already_selected {
+                format!("Already in {}", self.active.name)
+            } else {
+                format!("Switched to {}", self.active.name)
+            };
+            self.echo(msg, cx);
+            cx.notify();
+            return;
+        }
+
+        // If the file is already open in another tab group (or as an unattached
+        // single-workspace primary buffer that promotes to its own tab group),
+        // switch directly to that tab group.
+        if let Some(existing_name) = self
+            .inactive
+            .iter()
+            .find(|doc| {
+                doc.path
+                    .as_deref()
+                    .is_some_and(|p| buffers::file_identity(p) == identity)
+            })
+            .map(|doc| doc.name.clone())
+        {
+            if self.is_single_pane_single_local_ws() {
+                self.promote_single_workspace_primary_buffers_to_tab_groups(None);
+            }
+            if self.switch_to_other_tab_group_for_buffer(&existing_name, true, cx) {
+                self.clear_non_primary_if_active_primary();
+                self.echo(format!("Switched to {}", self.active.name), cx);
+                return;
+            }
+        }
+
+        // Avoid creating an empty extra tab group if an async open for this
+        // exact file is already in flight (e.g. a fast double-click).
+        if self.pending_opens.contains(&identity) {
+            return;
+        }
+
+        // Open in a new workspace tab group of its own (reusing the active tab
+        // group in place only when it is a sole untouched empty `[No Name]`
+        // placeholder; `prepare_new_workspace_tab` already reuses `*welcome*`
+        // / non-visible special-only tab groups in place).
+        let reuse_sole_empty_no_name = self.active_workspace_host().is_local()
+            && self.panes.len() == 1
+            && Self::is_untouched_empty_no_name(&self.active);
+        if !reuse_sole_empty_no_name {
+            self.prepare_new_workspace_tab();
+            self.sync_tab_groups();
+            cx.notify();
+        }
+
+        let target = self
+            .active_workspace_host()
+            .is_local()
+            .then(|| {
+                self.active_tab_group_id()
+                    .map(|id| (id, self.selected_pane))
+            })
+            .flatten();
+        self.find_file_in_target_pane(trimmed, target, cx);
     }
 
     /// Update open buffers and LSP handles after the explorer renames a path.

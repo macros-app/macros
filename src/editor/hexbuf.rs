@@ -539,6 +539,8 @@ impl Editor {
         let name = self.unique_buffer_name(&name, &path);
         let read_only = path.exists() && !crate::save::writable(&path);
         let size = bytes.len();
+        let prev_empty =
+            Self::is_untouched_empty_no_name(&self.active).then(|| self.active.name.clone());
         self.install_hex_doc(
             name.clone(),
             Some(path.clone()),
@@ -547,6 +549,8 @@ impl Editor {
             cx,
         );
         self.active.read_only = read_only;
+        self.clear_non_primary_if_active_primary();
+        self.drop_unused_empty_no_name(prev_empty);
         self.echo(
             format!(
                 "Visiting {name} as hex ({}) — C-s searches, M-g g goes to an offset",

@@ -601,6 +601,44 @@ mod dired_file_ops {
         assert_eq!(engine.eval("*dired-dir*").unwrap().value.unwrap(), "\"/\"");
     }
 
+    /// Both flat `dired-visit` and `dired-sidebar-visit` open files via
+    /// `OpenFileFromExplorer` so they land as a primary buffer in a new tab
+    /// group of their own.
+    #[test]
+    fn dired_visit_and_sidebar_visit_open_file_from_explorer() {
+        let engine = engine();
+        let out = engine
+            .eval(
+                r#"(begin
+                     (set! *dired-entries* (list (cons 0 "/tmp/sample.rs")))
+                     (dired-visit))"#,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                out.commands.as_slice(),
+                [EditorCommand::OpenFileFromExplorer(p)] if p == "/tmp/sample.rs"
+            ),
+            "expected OpenFileFromExplorer from dired-visit, got {:?}",
+            out.commands
+        );
+        let sb_out = engine
+            .eval(
+                r#"(begin
+                     (set! *dired-sidebar-entries* (list (list 0 "/tmp/sample.rs" #f)))
+                     (dired-sidebar-visit))"#,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                sb_out.commands.as_slice(),
+                [EditorCommand::OpenFileFromExplorer(p)] if p == "/tmp/sample.rs"
+            ),
+            "expected OpenFileFromExplorer from dired-sidebar-visit, got {:?}",
+            sb_out.commands
+        );
+    }
+
     /// Sidebar: collapsing a directory drops the marks it hides, and a rename
     /// carries marks and open subdirectories to the new name.
     #[test]
