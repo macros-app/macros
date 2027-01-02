@@ -266,6 +266,14 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     });
     // `(open-file path)` — visit `path` asynchronously in a buffer.
     register_unary(reg, queue, "open-file", EditorCommand::OpenFile);
+    // `(open-file-from-explorer path)` — visit `path` as a primary buffer in a
+    // new tab group of its own.
+    register_unary(
+        reg,
+        queue,
+        "open-file-from-explorer",
+        EditorCommand::OpenFileFromExplorer,
+    );
     // `(open-file-other-window path)` — visit `path` in another pane (splitting
     // if only one pane is open).
     register_unary(

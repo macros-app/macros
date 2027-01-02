@@ -415,7 +415,7 @@
               (set! *dired-sidebar-expanded*
                     (dired-subtree-toggled *dired-sidebar-expanded* dir))
               (dired-sidebar-render))
-            (open-file-other-window path))))))
+            (open-file-from-explorer path))))))
 
 ;; --- marks + delete ---------------------------------------------------------
 (define (dired-sidebar-mark)

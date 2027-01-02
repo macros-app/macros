@@ -307,6 +307,9 @@ pub(crate) fn doc_tab_tier(doc: &Document) -> BufferTabTier {
     if doc.grid.is_some() || doc.hex.is_some() {
         return BufferTabTier::Primary;
     }
+    if doc.path.is_some() && doc.special.is_none() {
+        return BufferTabTier::Primary;
+    }
     let is_terminal = buffers::is_terminal_doc(doc);
     let display_name = doc
         .remote

@@ -229,14 +229,42 @@ impl Editor {
 
     /// Open `path` in a window *other* than the selected one — the sidebar
     /// pattern (dired-sidebar/dired): `RET` on a file keeps the tree and shows the
-    /// file in the previously focused editing pane (falling back to the first
-    /// other non-sidebar pane, or splitting if the selected pane is the only one).
-    /// Focus moves to the file's window.
+    /// file as a primary buffer in the current tab group's previously focused
+    /// editing pane (focusing an existing non-sidebar pane if already visible
+    /// here, falling back to the first other non-sidebar pane, or splitting if
+    /// the selected pane is the only one). Never shifts to another tab group.
     pub(in crate::editor) fn open_file_other_window(
         &mut self,
         path: String,
         cx: &mut Context<Self>,
     ) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let expanded = PathBuf::from(expand_path(trimmed));
+        if expanded.as_os_str().is_empty() {
+            return;
+        }
+        let canonical = crate::remote::canonical(&expanded).unwrap_or(expanded);
+        if crate::remote::parse_path(&canonical).is_none()
+            && self.active_workspace_host().is_remote()
+        {
+            self.ensure_local_workspace(cx);
+        }
+
+        // If another non-sidebar pane in the current tab group already displays
+        // this file, focus it instead of duplicating it into a second pane.
+        let identity = file_identity(&canonical);
+        if let Some(pane_id) = self.pane_visiting_in_current_tab_group(&identity, true) {
+            self.select_pane(pane_id, cx);
+            self.clear_pane_ephemeral(pane_id);
+            self.clear_non_primary_if_active_primary();
+            self.echo(format!("Switched to {}", self.active.name), cx);
+            cx.notify();
+            return;
+        }
+
         let leaves = self.layout.leaves();
         let is_sidebar_pane = |id: usize| -> bool {
             self.pane(id)
@@ -265,7 +293,12 @@ impl Editor {
             }
         };
         self.select_pane(target, cx);
-        self.find_file(&path, cx);
+        let async_target = self
+            .active_workspace_host()
+            .is_local()
+            .then(|| self.active_tab_group_id().map(|id| (id, target)))
+            .flatten();
+        self.find_file_in_target_pane(trimmed, async_target, cx);
     }
 
     /// `:e!` / `M-x revert-buffer`: re-read the visited file from disk,

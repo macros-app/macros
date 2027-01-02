@@ -170,7 +170,11 @@ impl Editor {
             });
             self.spawn_grid_parse(name.clone(), bytes, ext, cancel, progress, cx);
         }
+        let prev_empty =
+            Self::is_untouched_empty_no_name(&self.active).then(|| self.active.name.clone());
         self.install_grid_doc(name.clone(), Some(path), grid, true, cx);
+        self.clear_non_primary_if_active_primary();
+        self.drop_unused_empty_no_name(prev_empty);
         let problems = self
             .active
             .grid

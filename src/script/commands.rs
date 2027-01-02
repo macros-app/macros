@@ -292,6 +292,9 @@ pub enum EditorCommand {
     FindFile,
     /// Open a file by path (a Helm action / programmatic open).
     OpenFile(String),
+    /// Open a file chosen in a file explorer (`dired-sidebar` or flat `*dired*`)
+    /// as a primary buffer in a new tab group of its own.
+    OpenFileFromExplorer(String),
     SwitchBuffer,
     /// Create and switch to a fresh empty `[No Name]` buffer in the selected pane.
     NewEmptyBuffer,
@@ -1426,6 +1429,7 @@ impl EditorCommand {
             self,
             FindFile
                 | OpenFile(_)
+                | OpenFileFromExplorer(_)
                 | SwitchBuffer
                 | NewEmptyBuffer
                 | SwitchToBufferNamed(_)

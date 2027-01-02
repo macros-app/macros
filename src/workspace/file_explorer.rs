@@ -1030,6 +1030,10 @@ impl Workspace {
         self.editor.update(cx, |ed, cx| {
             ed.open_file_from_explorer(&path_str, split_right, cx);
         });
+        // Opening a file from the explorer creates/switches to its tab group;
+        // record that tab group ID so the sidebar keeps its current root and
+        // expanded folders instead of re-rooting out from under the user's click.
+        self.file_explorer.last_tab_group_id = self.editor.read(cx).active_tab_group_id();
         if focus_editor {
             let focus = self.editor.read(cx).focus_handle.clone();
             window.focus(&focus, cx);
