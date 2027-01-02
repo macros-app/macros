@@ -250,11 +250,14 @@ enum MinibufferPurpose {
     },
     /// A yes/no confirmation gating `action`.
     Confirm(PendingAction),
-    /// Quit-time save offer: `yes` saves all modified buffers then quits, `no`
-    /// quits discarding changes, `C-g` cancels the quit. `relaunch`: the quit
-    /// was requested by the update pill, so relaunch into the staged build
-    /// once (and only once) the quit actually goes ahead.
-    QuitSave { relaunch: bool },
+    /// Quit-time save offer: saves all modified buffers then quits/closes,
+    /// discards changes, or cancels. `relaunch`: the quit was requested by the
+    /// update pill, so relaunch into the staged build once the quit goes ahead.
+    /// `closing_window`: closing one window while others stay open.
+    QuitSave {
+        relaunch: bool,
+        closing_window: bool,
+    },
     /// LSP completion: replace the word at `completion_range` with the choice.
     CompleteAtPoint,
     /// evil `/` (forward) / `?` (backward) — regex search.
@@ -578,6 +581,8 @@ struct Minibuffer {
     /// Steel fn called with "" when this read ends WITHOUT a submit — C-g, or
     /// displaced by another read — so a caller waiting on it can unwind.
     on_cancel: Option<String>,
+    /// Selected action index in the top close-confirmation sheet.
+    confirm_selected: usize,
 }
 
 /// A snapshot of the active minibuffer for rendering, split at the cursor.
@@ -586,6 +591,37 @@ pub struct MinibufferView {
     pub before: String,
     pub after: String,
     pub message: String,
+}
+
+/// One selectable action in the top close-confirmation sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseConfirmAction {
+    /// Save the modified buffer to disk, then close it.
+    SaveAndClose,
+    /// Discard unsaved changes and close the buffer.
+    DiscardAndClose,
+    /// Cancel closing and keep the buffer open.
+    Cancel,
+}
+
+/// One rendered row in [`CloseConfirmSheetView`].
+#[derive(Clone, Debug)]
+pub struct CloseConfirmItem {
+    pub action: CloseConfirmAction,
+    pub label: String,
+    pub description: String,
+    pub shortcut: &'static str,
+    pub destructive: bool,
+    pub selected: bool,
+}
+
+/// Snapshot of the top confirmation sheet shown when closing a modified buffer
+/// requires confirmation.
+#[derive(Clone, Debug)]
+pub struct CloseConfirmSheetView {
+    pub title: String,
+    pub subtitle: String,
+    pub items: Vec<CloseConfirmItem>,
 }
 
 /// Filesystem watching (auto-revert + dired-sidebar/dired live refresh),

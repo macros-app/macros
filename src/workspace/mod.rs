@@ -451,6 +451,7 @@ impl Render for Workspace {
         let helm_lines =
             Self::helm_max_lines(viewport_height, cx.global::<crate::settings::Settings>());
         let helm = self.editor.read(cx).helm_view(helm_lines);
+        let close_confirm = self.editor.read(cx).close_confirm_sheet_view();
         let minibuffer = self.editor.read(cx).minibuffer_view();
         let buffer_switcher_max_h = crate::editor::buffer_switcher_max_viewport_height(
             viewport_height,
@@ -488,7 +489,9 @@ impl Render for Workspace {
             Some(self.render_transient(transient, colors, window_active, cx))
         } else if let Some(helm) = helm {
             Some(self.render_helm(helm, viewport_height, colors, window_active, cx))
-        } else if let Some(mb) = minibuffer {
+        } else if close_confirm.is_none()
+            && let Some(mb) = minibuffer
+        {
             Some(self.render_minibuffer(mb, colors, cx))
         } else {
             self.render_status_line(colors, cx)
@@ -764,6 +767,12 @@ impl Render for Workspace {
                     this.close_app_menu(cx);
                     cx.stop_propagation();
                 } else if ev.keystroke.key == "escape"
+                    && this.editor.read(cx).close_confirm_sheet_view().is_some()
+                {
+                    this.editor
+                        .update(cx, |editor, cx| editor.close_confirm_cancel(cx));
+                    cx.stop_propagation();
+                } else if ev.keystroke.key == "escape"
                     && this.editor.read(cx).new_buffer_menu_is_open()
                 {
                     this.editor
@@ -785,17 +794,29 @@ impl Render for Workspace {
                             .bottom_0()
                             .left_0()
                             .right_0()
-                            .font(font)
+                            .font(font.clone())
                             .child(bottom),
                     )
                 } else {
-                    root.child(div().w_full().font(font).child(bottom))
+                    root.child(div().w_full().font(font.clone()).child(bottom))
                 }
             });
-        // Behind an unfolded title-bar menu, in-window app menu, or right-click
-        // context menu (each deferred above everything), a backdrop folds it on
-        // a stray click.
-        if let Some(menu) = &context_menu {
+        // Top close-confirmation sheet takes highest priority over menus so the
+        // user can't miss an unsaved-changes guard.
+        if let Some(sheet) = close_confirm {
+            let top_offset = if show_title_bar {
+                TITLE_BAR_HEIGHT
+            } else {
+                px(0.)
+            } + if has_classic_menubar {
+                menubar::CLASSIC_MENUBAR_HEIGHT
+            } else {
+                px(0.)
+            } + px(10.);
+            root = root
+                .child(self.render_close_confirm_backdrop(cx))
+                .child(self.render_close_confirm_sheet(sheet, top_offset, colors, font, cx));
+        } else if let Some(menu) = &context_menu {
             root = root
                 .child(self.render_context_menu_backdrop(cx))
                 .child(self.render_context_menu(menu, window.viewport_size(), colors, cx));
