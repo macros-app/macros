@@ -2691,4 +2691,194 @@ mod search_replace_tests {
             );
         }
     }
+
+    #[test]
+    fn evil_and_helix_motions_respect_narrowing_and_helix_guards_read_only() {
+        let (e, _rx) = ScriptEngine::new();
+        for m in ["evil", "helix"] {
+            load_with_deps(&e, m);
+        }
+
+        // Evil gg / G / 1G / 99G / evil-last-line / evil-lines-range inside narrowing.
+        let text = "TOP\n  mid1\n  mid2\nBOT\n";
+        e.set_snapshot(EditorSnapshot {
+            text: Rope::from_str(text),
+            point: 13,
+            narrow: Some((4, 18)), // "  mid1\n  mid2\n"
+            ..Default::default()
+        });
+        assert_eq!(
+            e.eval("(evil-last-line)").unwrap().value.as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            e.eval("(evil-lines-range 99)").unwrap().value.as_deref(),
+            Some("(11 18 #f)")
+        );
+        let gg_cmds = e.eval("(evil-goto-first-line)").unwrap().commands;
+        assert!(
+            gg_cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::GotoChar(6))),
+            "gg should land on first non-blank of narrowed line 1: {gg_cmds:?}"
+        );
+        let g_cmds = e.eval("(evil-goto-last-line)").unwrap().commands;
+        assert!(
+            g_cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::GotoChar(13))),
+            "G should land on first non-blank of narrowed line 2: {g_cmds:?}"
+        );
+        let n_cmds = e.eval("(evil-goto-line-count 1)").unwrap().commands;
+        assert!(
+            n_cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::GotoChar(6))),
+            "1G should clamp to first narrowed line: {n_cmds:?}"
+        );
+
+        // Helix gg / ge / j / k stay inside narrowed region.
+        let htext = "TOP\nmid1\nmid2\nBOT\n";
+        e.set_snapshot(EditorSnapshot {
+            text: Rope::from_str(htext),
+            point: 4,
+            selections: vec![(4, 4)],
+            narrow: Some((4, 14)), // "mid1\nmid2\n"
+            ..Default::default()
+        });
+        assert!(
+            e.eval("(helix-goto-top)")
+                .unwrap()
+                .commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::SetSelections(p) if p == &[(4, 4)]))
+        );
+        assert!(
+            e.eval("(helix-goto-bottom)")
+                .unwrap()
+                .commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::SetSelections(p) if p == &[(9, 9)]))
+        );
+        assert!(
+            e.eval("(helix-line-up)")
+                .unwrap()
+                .commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::SetSelections(p) if p == &[(4, 4)]))
+        );
+        e.set_snapshot(EditorSnapshot {
+            text: Rope::from_str(htext),
+            point: 9,
+            selections: vec![(9, 9)],
+            narrow: Some((4, 14)),
+            ..Default::default()
+        });
+        assert!(
+            e.eval("(helix-line-down)")
+                .unwrap()
+                .commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::SetSelections(p) if p == &[(9, 9)]))
+        );
+
+        // Helix mutating commands refuse read-only buffers cleanly.
+        e.set_snapshot(EditorSnapshot {
+            text: Rope::from_str("alpha beta\ngamma delta\n"),
+            point: 5,
+            selections: vec![(0, 5)],
+            read_only: true,
+            ..Default::default()
+        });
+        for expr in [
+            "(helix-delete)",
+            "(helix-change)",
+            "(helix-replace-char)",
+            r#"(helix-replace-dispatch "x")"#,
+            "(helix-switch-case)",
+            "(helix-to-lowercase)",
+            "(helix-to-uppercase)",
+            "(helix-join-lines)",
+            "(helix-reflow)",
+            "(helix-open-below)",
+            "(helix-open-above)",
+        ] {
+            let cmds = e.eval(expr).unwrap().commands;
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, EditorCommand::Message(m) if m == "Buffer is read-only")),
+                "{expr} should echo read-only: {cmds:?}"
+            );
+            assert!(
+                !cmds.iter().any(|c| matches!(
+                    c,
+                    EditorCommand::DeleteRegion { .. }
+                        | EditorCommand::ReplaceRegion { .. }
+                        | EditorCommand::SetSelections(_)
+                        | EditorCommand::ClipboardSet(_)
+                        | EditorCommand::ReadChar { .. }
+                        | EditorCommand::EvilInsertState
+                        | EditorCommand::Newline
+                        | EditorCommand::OpenLine
+                )),
+                "{expr} must not mutate, copy, prompt, or enter insert on read-only: {cmds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn results_apply_skips_read_only_source_buffer() {
+        let (e, _rx) = ScriptEngine::new();
+        load_with_deps(&e, "occur");
+        e.set_buffer_names(vec!["*occur*".into(), "src.txt".into()]);
+        e.set_snapshot(EditorSnapshot {
+            name: "*occur*".into(),
+            text: Rope::from_str("1 match\n      1:café EDITED"),
+            line: 1,
+            ..Default::default()
+        });
+        e.eval(
+            r#"(results-set! "*occur*" "1 match" "occur-mode" "café"
+                 (list (results-record "src.txt" "" 0 "      1:" "café alpha")))"#,
+        )
+        .unwrap();
+        let start_cmds = e.eval("(results-apply)").unwrap().commands;
+        assert!(
+            start_cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::SwitchToBufferNamed(b) if b == "src.txt")),
+            "should switch to open source buffer: {start_cmds:?}"
+        );
+
+        // Now simulate the timer callback with the read-only source buffer active.
+        e.set_snapshot(EditorSnapshot {
+            name: "src.txt".into(),
+            text: Rope::from_str("café alpha\n"),
+            read_only: true,
+            ..Default::default()
+        });
+        let step_cmds = e.eval("(results-apply-buffer-step)").unwrap().commands;
+        assert!(
+            !step_cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::ReplaceRegion { .. })),
+            "must not queue ReplaceRegion on read-only source: {step_cmds:?}"
+        );
+        assert!(
+            step_cmds.iter().any(|c| matches!(
+                c,
+                EditorCommand::Message(m)
+                    if m.contains("Applied 0 changes") && m.contains("1 skipped: buffer is read-only")
+            )),
+            "should report 0 applied and 1 read-only skip: {step_cmds:?}"
+        );
+        // The *occur* record keeps its original text (not falsely updated to "café EDITED").
+        assert_eq!(
+            e.eval(r#"(record-text (vector-ref (results-records (results-spec "*occur*")) 0))"#)
+                .unwrap()
+                .value
+                .as_deref(),
+            Some(r#""café alpha""#)
+        );
+    }
 }

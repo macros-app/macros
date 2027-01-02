@@ -22,13 +22,14 @@
 ;; at least 1. `(prefix-count)` itself is 0 when no count was typed.
 (define (evil-count) (max 1 (prefix-count)))
 
-;; The last line a linewise op can reach: a buffer ending in "\n" has a phantom
-;; empty line after it that Vim doesn't count.
+;; The last accessible line a linewise op can reach: respects narrowing
+;; (`point-min`..`point-max`) and excludes the phantom empty line after a
+;; trailing "\n" that Vim doesn't count.
 (define (evil-last-line)
-  (let ((mx (point-max)) (n (line-count)))
-    (if (and (> mx 0) (equal? (buffer-substring (- mx 1) mx) "\n") (> n 1))
-        (- n 2)
-        (- n 1))))
+  (let ((lo (point-min)) (mx (point-max)))
+    (if (and (> mx lo) (equal? (buffer-substring (- mx 1) mx) "\n"))
+        (line-of-pos (- mx 1))
+        (line-of-pos mx))))
 
 ;; The `n` whole lines from point's line down (clamped at the last line), as
 ;; (start end eof?): `end` is past the last line's newline, or — when that line
@@ -111,33 +112,30 @@
   (let* ((b (line-bounds)) (s (car b)) (e (cadr b)))
     (goto-char (evil-skip-blanks-to s e))))
 
-;; gg / G — first / last line, on its first non-blank. Scanned directly: point
-;; reads are a pre-command snapshot, so we can't jump-then-read-the-new-line.
-;; `5G` / `5gg` — line 5 (1-based), on its first non-blank.
+;; gg / G — first / last accessible line, on its first non-blank. Respects
+;; narrowing (`point-min`..`point-max`).
+;; `5G` / `5gg` — line 5 (1-based), clamped to the accessible line range.
 (define (evil-goto-line-count n)
-  (let* ((ln (min (evil-last-line) (max 0 (- n 1))))
-         (s (pos-at-char-column ln 0)))
-    (goto-char (evil-skip-blanks-to s (line-end-pos s)))))
+  (let* ((lo (point-min)) (mx (point-max))
+         (first (line-of-pos lo))
+         (ln (min (evil-last-line) (max first (- n 1))))
+         (s (max lo (pos-at-char-column ln 0)))
+         (e (min mx (line-end-pos s))))
+    (goto-char (evil-skip-blanks-to s e))))
 (define (evil-goto-first-line)
   (if (> (prefix-count) 0) (evil-goto-line-count (prefix-count)) (evil-goto-first-line-0)))
 (define (evil-goto-last-line)
   (if (> (prefix-count) 0) (evil-goto-line-count (prefix-count)) (evil-goto-last-line-0)))
 (define (evil-goto-first-line-0)
-  (let* ((mx (point-max))
-         (end (let loop ((i 0))
-                (cond ((>= i mx) mx)
-                      ((equal? (buffer-substring i (+ i 1)) "\n") i)
-                      (else (loop (+ i 1)))))))
-    (goto-char (evil-skip-blanks-to 0 end))))
+  (let* ((lo (point-min)) (mx (point-max))
+         (end (min mx (line-end-pos lo))))
+    (goto-char (evil-skip-blanks-to lo end))))
 (define (evil-goto-last-line-0)
-  (let* ((mx (point-max))
-         ;; ignore one trailing newline so a file ending in "\n" doesn't land us
-         ;; on a phantom empty line below the text.
-         (end (if (and (> mx 0) (equal? (buffer-substring (- mx 1) mx) "\n")) (- mx 1) mx))
-         (start (let loop ((i end))
-                  (cond ((<= i 0) 0)
-                        ((equal? (buffer-substring (- i 1) i) "\n") i)
-                        (else (loop (- i 1)))))))
+  (let* ((lo (point-min)) (mx (point-max))
+         ;; ignore one trailing newline so a file/narrowed region ending in "\n"
+         ;; doesn't land on a phantom empty line below the text.
+         (end (if (and (> mx lo) (equal? (buffer-substring (- mx 1) mx) "\n")) (- mx 1) mx))
+         (start (max lo (line-start-pos end))))
     (goto-char (evil-skip-blanks-to start end))))
 
 ;; e — end of word: land ON the last char of the current/next word. Backed by

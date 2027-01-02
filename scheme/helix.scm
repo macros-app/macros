@@ -31,16 +31,21 @@
 ;; high→low so earlier offsets stay valid; newlines are preserved so a
 ;; multi-line selection keeps its shape.
 (define (helix-replace-dispatch ch)
-  (let ((desc (helix-sort (helix-ranges-asc) (lambda (x y) (> (car x) (car y)))))
-        (c (car (string->list ch))))
-    (for-each
-     (lambda (r)
-       (replace-region (car r) (cdr r)
-         (list->string
-          (map (lambda (x) (if (equal? x #\newline) x c))
-               (string->list (buffer-substring (car r) (cdr r)))))))
-     desc)))
-(define (helix-replace-char) (read-char "r-" 'helix-replace-dispatch))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((desc (helix-sort (helix-ranges-asc) (lambda (x y) (> (car x) (car y)))))
+            (c (car (string->list ch))))
+        (for-each
+         (lambda (r)
+           (replace-region (car r) (cdr r)
+             (list->string
+              (map (lambda (x) (if (equal? x #\newline) x c))
+                   (string->list (buffer-substring (car r) (cdr r)))))))
+         desc))))
+(define (helix-replace-char)
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (read-char "r-" 'helix-replace-dispatch)))
 
 ;; --- selection plumbing ----------------------------------------------------
 ;; `(selections)` → flat (a0 h0 a1 h1 …). Chunk it into ((a0 . h0) (a1 . h1) …).
@@ -132,7 +137,13 @@
 ;; (the same rule `line_offset` and `mc_add_line` follow on the Rust side).
 ;; `char-column` / `pos-at-char-column` are the pure bridges for it.
 (define (helix-line-move dir)
-  (let ((last (- (line-count) 1)))
+  (let* ((lo (point-min)) (mx (point-max))
+         (first (line-of-pos lo))
+         ;; When narrowed to a range ending right after a newline, `mx` sits at
+         ;; the start of the excluded next line — stop on the line before it.
+         (last (if (and (< mx (buffer-size)) (> mx lo) (= (line-start-pos mx) mx))
+                   (line-of-pos (- mx 1))
+                   (line-of-pos mx))))
     (helix-move
       (lambda (c)
         (let* ((ln  (line-of-pos c))
@@ -141,9 +152,9 @@
           ;; Clamp rather than wrap: `pos-at-char-column` clamps silently, so
           ;; without this a `k` on line 0 would look like a no-op that still
           ;; reset the column.
-          (if (or (< tgt 0) (> tgt last))
+          (if (or (< tgt first) (> tgt last))
               c
-              (pos-at-char-column tgt col))))
+              (max lo (min mx (pos-at-char-column tgt col))))))
       #f)))
 (define (helix-line-down) (helix-line-move 1))
 (define (helix-line-up)   (helix-line-move -1))
@@ -288,16 +299,20 @@
 ;; high-offset-first so earlier edits don't shift later ranges; the resulting
 ;; cursors are computed up front from the snapshot.
 (define (helix-delete-core)
-  (helix-set-extend! #f)
-  (let* ((asc  (helix-merge-ranges (helix-ranges-asc)))
-         (desc (helix-sort asc (lambda (x y) (> (car x) (car y))))))
-    (when (not (null? asc))
-      (helix-copy-ranges asc)
-      (for-each (lambda (r) (delete-region (car r) (cdr r))) desc)
-      (helix-set! (helix-cursors-after-delete asc)))))
+  (if (buffer-read-only?)
+      (begin (message "Buffer is read-only") #f)
+      (begin
+        (helix-set-extend! #f)
+        (let* ((asc  (helix-merge-ranges (helix-ranges-asc)))
+               (desc (helix-sort asc (lambda (x y) (> (car x) (car y))))))
+          (when (not (null? asc))
+            (helix-copy-ranges asc)
+            (for-each (lambda (r) (delete-region (car r) (cdr r))) desc)
+            (helix-set! (helix-cursors-after-delete asc))))
+        #t)))
 
 (define (helix-delete) (helix-delete-core))       ; d
-(define (helix-change) (helix-delete-core) (evil-insert-state)) ; c
+(define (helix-change) (when (helix-delete-core) (evil-insert-state))) ; c
 
 ;; --- entering insert -------------------------------------------------------
 ;; Collapse each selection to a bare cursor at its start (`i`) or end (`a`), then
@@ -326,15 +341,21 @@
 ;; active selection, so after `w`/`x` a plain move-end-of-line + newline would
 ;; delete the selected text (and `x o` wiped two lines).
 (define (helix-open-below)
-  (helix-set-extend! #f)
-  (let* ((s (car (helix-selections))) (le (line-end-pos (helix-cursor s))))
-    (helix-set! (list (cons le le))))
-  (newline) (evil-insert-state))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (begin
+        (helix-set-extend! #f)
+        (let* ((s (car (helix-selections))) (le (line-end-pos (helix-cursor s))))
+          (helix-set! (list (cons le le))))
+        (newline) (evil-insert-state))))
 (define (helix-open-above)
-  (helix-set-extend! #f)
-  (let* ((s (car (helix-selections))) (ls (line-start-pos (min (car s) (cdr s)))))
-    (helix-set! (list (cons ls ls))))
-  (open-line) (evil-insert-state))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (begin
+        (helix-set-extend! #f)
+        (let* ((s (car (helix-selections))) (ls (line-start-pos (min (car s) (cdr s)))))
+          (helix-set! (list (cons ls ls))))
+        (open-line) (evil-insert-state))))
 
 ;; `I` / `A` — collapse each selection to its line's first non-blank / end,
 ;; then insert; typed text lands on every line at once (multiple-cursors).
@@ -362,11 +383,13 @@
 ;; folds the single grapheme under it). Edits run high→low; the selections are
 ;; left as they were (case folding is length-preserving for ASCII).
 (define (helix-fold-ranges folder)
-  (let ((desc (helix-sort (helix-ranges-asc) (lambda (x y) (> (car x) (car y))))))
-    (for-each (lambda (r)
-                (replace-region (car r) (cdr r)
-                                (folder (buffer-substring (car r) (cdr r)))))
-              desc)))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let ((desc (helix-sort (helix-ranges-asc) (lambda (x y) (> (car x) (car y))))))
+        (for-each (lambda (r)
+                    (replace-region (car r) (cdr r)
+                                    (folder (buffer-substring (car r) (cdr r)))))
+                  desc))))
 (define (helix-switch-case)  (helix-fold-ranges string-toggle-case))
 (define (helix-to-lowercase) (helix-fold-ranges string-downcase))
 (define (helix-to-uppercase) (helix-fold-ranges string-upcase))
@@ -404,11 +427,13 @@
    #f))
 
 ;; --- goto (g …) ------------------------------------------------------------
-(define (helix-goto-top)    (helix-set! (list (cons 0 0))))
+(define (helix-goto-top)
+  (let ((lo (point-min))) (helix-set! (list (cons lo lo)))))
 ;; ge — the start of the LAST LINE (not the buffer end; a trailing newline's
-;; phantom empty line doesn't count).
+;; phantom empty line doesn't count). Respects narrowing.
 (define (helix-goto-bottom)
-  (let ((s (pos-at-char-column (evil-last-line) 0))) (helix-set! (list (cons s s)))))
+  (let ((s (max (point-min) (min (point-max) (pos-at-char-column (evil-last-line) 0)))))
+    (helix-set! (list (cons s s)))))
 
 ;; Scrolling moves the cursor; collapse first so it doesn't drag a selection.
 (define (helix-half-page-down) (helix-collapse) (evil-scroll-down))
@@ -424,38 +449,40 @@
 ;; pattern, except the shift is each block's new-minus-old BYTE length.
 ;; `extend-single` grows a one-line block to include the next line (for J).
 (define (helix-transform-line-blocks transform extend-single)
-  (let* ((mx (point-max))
-         (asc (helix-sort
-               (map (lambda (s)
-                      (let* ((lo (min (car s) (cdr s)))
-                             (hi (max (car s) (cdr s)))
-                             (ls (line-start-pos lo))
-                             (le (line-end-pos (max lo (- hi 1)))))
-                        (if (and extend-single
-                                 (= le (line-end-pos ls))     ; a single line…
-                                 (< (+ le 1) mx))             ; …with one below
-                            (cons ls (line-end-pos (+ le 1)))
-                            (cons ls le))))
-                    (helix-selections))
-               (lambda (x y) (< (car x) (car y)))))
-         (merged (helix-merge-ranges asc))
-         ;; ((range . new-text) …) in ascending order.
-         (blocks (map (lambda (r)
-                        (cons r (transform (buffer-substring (car r) (cdr r)))))
-                      merged)))
-    (when (not (null? blocks))
-      (for-each (lambda (b)
-                  (let ((r (car b))) (replace-region (car r) (cdr r) (cdr b))))
-                (reverse blocks))
-      (helix-set!
-       (let loop ((bs blocks) (delta 0) (acc '()))
-         (if (null? bs)
-             (reverse acc)
-             (let* ((r (car (car bs))) (new (cdr (car bs)))
-                    (s (+ (car r) delta)))
-               (loop (cdr bs)
-                     (+ delta (- (utf8-length new) (- (cdr r) (car r))))
-                     (cons (cons s s) acc)))))))))
+  (if (buffer-read-only?)
+      (message "Buffer is read-only")
+      (let* ((mx (point-max))
+             (asc (helix-sort
+                   (map (lambda (s)
+                          (let* ((lo (min (car s) (cdr s)))
+                                 (hi (max (car s) (cdr s)))
+                                 (ls (line-start-pos lo))
+                                 (le (line-end-pos (max lo (- hi 1)))))
+                            (if (and extend-single
+                                     (= le (line-end-pos ls))     ; a single line…
+                                     (< (+ le 1) mx))             ; …with one below
+                                (cons ls (line-end-pos (+ le 1)))
+                                (cons ls le))))
+                        (helix-selections))
+                   (lambda (x y) (< (car x) (car y)))))
+             (merged (helix-merge-ranges asc))
+             ;; ((range . new-text) …) in ascending order.
+             (blocks (map (lambda (r)
+                            (cons r (transform (buffer-substring (car r) (cdr r)))))
+                          merged)))
+        (when (not (null? blocks))
+          (for-each (lambda (b)
+                      (let ((r (car b))) (replace-region (car r) (cdr r) (cdr b))))
+                    (reverse blocks))
+          (helix-set!
+           (let loop ((bs blocks) (delta 0) (acc '()))
+             (if (null? bs)
+                 (reverse acc)
+                 (let* ((r (car (car bs))) (new (cdr (car bs)))
+                        (s (+ (car r) delta)))
+                   (loop (cdr bs)
+                         (+ delta (- (utf8-length new) (- (cdr r) (car r))))
+                         (cons (cons s s) acc))))))))))
 
 ;; gq — Helix's `:reflow` on a key (`:` here is the vim ex bridge, which has no
 ;; reflow): re-wrap each selection's lines at *fill-column* (fill-text,

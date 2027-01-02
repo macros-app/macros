@@ -227,16 +227,17 @@ impl Editor {
     /// scheme/helix.scm drive every Normal-mode move through this.
     pub(super) fn set_selections(&mut self, sels: Vec<(usize, usize)>, cx: &mut Context<Self>) {
         self.clear_extra_selections();
-        // Clamp to the buffer AND snap to a char boundary, up front (the
-        // per-pair work borrows the buffer, the installation below needs `&mut
-        // self`). Scheme computes these offsets itself, so a byte-column motion
-        // can hand us an offset inside a multibyte character; the rope refuses
-        // to slice there, so normalise at the boundary rather than letting it
-        // reach `edit()`.
+        // Clamp to the accessible (narrowed) range AND snap to a char boundary,
+        // up front (the per-pair work borrows the buffer, the installation
+        // below needs `&mut self`). Scheme computes these offsets itself, so a
+        // byte-column motion can hand us an offset inside a multibyte character
+        // or outside the active narrowing; normalise at the boundary rather
+        // than letting it reach `edit()` or escape narrowing.
         let sels: Vec<(usize, usize)> = sels
             .into_iter()
             .map(|(a, h)| {
                 let snap = |x: usize| {
+                    let x = self.clamp_accessible(x);
                     self.active
                         .buffer
                         .char_to_byte(self.active.buffer.byte_to_char(x))
