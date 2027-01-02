@@ -372,7 +372,9 @@ impl Editor {
                 let target_name = match &pending {
                     PendingAction::KillBuffer(name)
                     | PendingAction::KillBufferAndWindow(name)
-                    | PendingAction::KillBufferAndWindowNamed(name) => Some(name.clone()),
+                    | PendingAction::KillBufferAndWindowNamed(name)
+                    | PendingAction::CloseActiveBuffer(name)
+                    | PendingAction::CloseWorkspaceTabBuffer { name, .. } => Some(name.clone()),
                     _ => None,
                 };
                 if let Some(name) = target_name
@@ -1026,14 +1028,26 @@ impl Editor {
             PendingAction::KillBuffer(name) => self.kill_buffer_named(&name, cx),
             PendingAction::KillBufferAndWindow(name) => {
                 // Only close the window if it still shows the buffer.
-                let was_active = name == self.active.name;
-                self.kill_buffer_named(&name, cx);
-                if was_active {
-                    self.delete_window(cx);
+                if name == self.active.name {
+                    self.kill_active_buffer_and_window_unconfirmed(cx);
+                } else {
+                    self.kill_buffer_named(&name, cx);
                 }
             }
             PendingAction::KillBufferAndWindowNamed(name) => {
                 self.kill_buffer_and_window_named(&name, cx);
+            }
+            PendingAction::CloseActiveBuffer(name) => {
+                if name == self.active.name {
+                    self.close_active_buffer_cascade(cx);
+                } else {
+                    self.close_empty_panes_showing_buffer(&name);
+                    self.kill_buffer_named(&name, cx);
+                    self.sync_tab_groups();
+                }
+            }
+            PendingAction::CloseWorkspaceTabBuffer { name, tab_id } => {
+                self.close_workspace_tab_after_confirm(tab_id, &name, cx);
             }
             PendingAction::KillRemoteBuffer {
                 alias,
@@ -1080,7 +1094,9 @@ fn close_confirm_target(purpose: &MinibufferPurpose) -> Option<(&str, bool)> {
         MinibufferPurpose::Confirm(
             PendingAction::KillBuffer(name)
             | PendingAction::KillBufferAndWindow(name)
-            | PendingAction::KillBufferAndWindowNamed(name),
+            | PendingAction::KillBufferAndWindowNamed(name)
+            | PendingAction::CloseActiveBuffer(name)
+            | PendingAction::CloseWorkspaceTabBuffer { name, .. },
         ) => Some((name.as_str(), false)),
         MinibufferPurpose::Confirm(PendingAction::KillRemoteBuffer { full_name, .. }) => {
             Some((full_name.as_str(), true))

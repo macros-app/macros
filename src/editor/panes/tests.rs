@@ -1696,3 +1696,263 @@ fn pane_header_split_with_action_creates_requested_buffer_types(cx: &mut gpui::T
         assert_eq!(e.workspace_tabs.len(), 1);
     });
 }
+
+#[gpui::test]
+fn closing_buffers_cascades_pane_then_tab_group_then_quits_without_special_fallbacks(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::editor::{Editor, make_document};
+
+    crate::editor::test_context(cx);
+    let quit_count = |cx: &mut gpui::TestAppContext| cx.read(crate::workspace::test_app_quit_count);
+    let base_quits = quit_count(cx);
+
+    let ed = cx.new(Editor::new);
+    ed.update(cx, |e, cx| {
+        // Tab group 1: `a.rs` | `b.rs` (where `b.rs`'s pane previously visited `*scratch*`
+        // and `*Messages*`, so special buffers sit in both pane history and `inactive`).
+        e.switch_to_doc(make_document("a.rs".into(), None, "fn a() {}\n"));
+        e.echo("seed messages", cx);
+        e.split_window(SplitAxis::Horizontal, cx);
+        let right = e.layout.leaves()[1];
+        e.select_pane(right, cx);
+        e.switch_to_buffer("*scratch*", cx);
+        e.switch_to_buffer("*Messages*", cx);
+        e.switch_to_doc(make_document("b.rs".into(), None, "fn b() {}\n"));
+
+        // Tab group 2: sole pane `c.rs` (started on `*scratch*` so only `*scratch*`
+        // sits in its pane history — no other real buffer in this tab group).
+        e.new_workspace_tab_with_action(super::NewBufferMenuAction::Scratch, cx);
+        e.switch_to_doc(make_document("c.rs".into(), None, "fn c() {}\n"));
+        assert_eq!(e.workspace_tabs.len(), 2);
+
+        // 1. Clicking pane "x" on Tab group 2's sole pane closes Tab group 2 and
+        //    switches back to Tab group 1 instead of showing `*scratch*` / `*Messages*`.
+        let tab2_pane = e.selected_pane;
+        e.pane_header_close(tab2_pane, cx);
+        assert_eq!(e.workspace_tabs.len(), 1, "tab group 2 should close");
+        assert!(e.doc("c.rs").is_none());
+        assert_eq!(e.layout.leaves().len(), 2);
+        assert_ne!(e.active.name, "*scratch*");
+        assert_ne!(e.active.name, "*Messages*");
+
+        // 2. Clicking pane "x" on `b.rs` in Tab group 1 skips `*scratch*` / `*Messages*`
+        //    in its pane history and collapses the split pane instead.
+        e.pane_header_close(right, cx);
+        assert_eq!(e.layout.leaves().len(), 1, "split pane should collapse");
+        assert_eq!(e.active.name, "a.rs");
+        assert!(e.doc("b.rs").is_none());
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        quit_count(cx),
+        base_quits,
+        "must not quit while a.rs is still open"
+    );
+
+    // 3. Clicking pane "x" on the last remaining buffer (`a.rs`) in the last tab
+    //    group closes Macros instead of dropping into `*scratch*` / `*Messages*`.
+    ed.update(cx, |e, cx| {
+        let last_pane = e.selected_pane;
+        e.pane_header_close(last_pane, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        quit_count(cx),
+        base_quits + 1,
+        "closing the last buffer in the last tab group must quit Macros"
+    );
+}
+
+#[gpui::test]
+fn closing_special_or_last_tab_group_quits_instead_of_toggling_scratch_and_messages(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::editor::{Editor, make_document};
+
+    crate::editor::test_context(cx);
+    let quit_count = |cx: &mut gpui::TestAppContext| cx.read(crate::workspace::test_app_quit_count);
+
+    // 1. Even if the user explicitly opens `*scratch*` or `*Messages*` as the only
+    //    buffer, clicking close quits Macros instead of toggling between them.
+    let base_quits = quit_count(cx);
+    let ed = cx.new(Editor::new);
+    ed.update(cx, |e, cx| {
+        e.echo("log entry", cx);
+        e.switch_to_buffer("*scratch*", cx);
+        assert!(e.has_buffer("*Messages*"));
+        let pane = e.selected_pane;
+        e.pane_header_close(pane, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        quit_count(cx),
+        base_quits + 1,
+        "closing *scratch* with no real buffers must quit instead of switching to *Messages*"
+    );
+
+    // 2. Clicking the titlebar tab "x" on the sole remaining workspace tab closes Macros.
+    let base_quits = quit_count(cx);
+    let ed2 = cx.new(Editor::new);
+    ed2.update(cx, |e, cx| {
+        e.switch_to_doc(make_document("only.rs".into(), None, "fn main() {}\n"));
+        let only_tab_id = e.workspace_tabs[e.active_workspace_idx].id;
+        e.close_workspace_tab(only_tab_id, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        quit_count(cx),
+        base_quits + 1,
+        "closing the sole workspace tab must quit Macros"
+    );
+
+    // 3. Clicking the titlebar single-pane buffer tab "x" on the last real buffer quits Macros.
+    let base_quits = quit_count(cx);
+    let ed3 = cx.new(Editor::new);
+    ed3.update(cx, |e, cx| {
+        e.switch_to_doc(make_document("solo.rs".into(), None, "fn main() {}\n"));
+        let tabs = e.titlebar_tabs();
+        assert_eq!(tabs.len(), 1);
+        let target = tabs[0].target.clone();
+        e.titlebar_tab_close(&target, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        quit_count(cx),
+        base_quits + 1,
+        "closing the last single-pane titlebar tab must quit Macros"
+    );
+}
+
+#[gpui::test]
+fn modified_buffer_confirm_closes_tab_group_on_save_or_discard(cx: &mut gpui::TestAppContext) {
+    use crate::editor::{
+        CloseConfirmAction, Editor, MinibufferPurpose, PendingAction, make_document,
+    };
+
+    crate::editor::test_context(cx);
+    let tmp = std::env::temp_dir().join(format!("macros-tab-close-confirm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let dirty_a = tmp.join("dirty_a.rs");
+    let dirty_b = tmp.join("dirty_b.rs");
+    std::fs::write(&dirty_a, "orig a\n").unwrap();
+    std::fs::write(&dirty_b, "orig b\n").unwrap();
+
+    let ed = cx.new(Editor::new);
+    ed.update(cx, |e, cx| {
+        e.switch_to_doc(make_document("keep.rs".into(), None, "keep\n"));
+
+        // Tab group 2: modified `dirty_a.rs` (sole real buffer in Tab group 2).
+        // Closing via pane "x" prompts, then Discard closes Tab group 2 and
+        // returns to `keep.rs`.
+        e.new_workspace_tab_with_action(super::NewBufferMenuAction::Scratch, cx);
+        let mut da = make_document("dirty_a.rs".into(), Some(dirty_a.clone()), "edited a\n");
+        da.modified = true;
+        e.switch_to_doc(da);
+        let pane2 = e.selected_pane;
+        e.pane_header_close(pane2, cx);
+        assert!(matches!(
+            e.minibuffer.as_ref().map(|m| &m.purpose),
+            Some(MinibufferPurpose::Confirm(PendingAction::CloseActiveBuffer(n)))
+                if n == "dirty_a.rs"
+        ));
+        e.close_confirm_pick(CloseConfirmAction::DiscardAndClose, cx);
+        assert_eq!(e.workspace_tabs.len(), 1);
+        assert_eq!(e.active.name, "keep.rs");
+        assert!(e.doc("dirty_a.rs").is_none());
+        assert_eq!(std::fs::read_to_string(&dirty_a).unwrap(), "orig a\n");
+
+        // Tab group 2 again: modified `dirty_b.rs`. Closing via tab "x" prompts, then
+        // Save and Close saves to disk, closes Tab group 2, and returns to `keep.rs`.
+        e.new_workspace_tab_with_action(super::NewBufferMenuAction::Scratch, cx);
+        let tab2_id = e.workspace_tabs[e.active_workspace_idx].id;
+        let mut db = make_document("dirty_b.rs".into(), Some(dirty_b.clone()), "saved b\n");
+        db.modified = true;
+        e.switch_to_doc(db);
+        e.close_workspace_tab(tab2_id, cx);
+        assert!(matches!(
+            e.minibuffer.as_ref().map(|m| &m.purpose),
+            Some(MinibufferPurpose::Confirm(PendingAction::CloseWorkspaceTabBuffer { name, tab_id }))
+                if name == "dirty_b.rs" && *tab_id == tab2_id
+        ));
+        e.close_confirm_pick(CloseConfirmAction::SaveAndClose, cx);
+        assert_eq!(e.workspace_tabs.len(), 1);
+        assert_eq!(e.active.name, "keep.rs");
+        assert!(e.doc("dirty_b.rs").is_none());
+        assert_eq!(std::fs::read_to_string(&dirty_b).unwrap(), "saved b\n");
+    });
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[gpui::test]
+fn closing_last_buffer_in_one_of_two_windows_closes_only_that_window(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::editor::{Editor, make_document};
+    use crate::workspace::Workspace;
+
+    crate::editor::test_context(cx);
+    let quit_count = |cx: &mut gpui::TestAppContext| cx.read(crate::workspace::test_app_quit_count);
+    let base_quits = quit_count(cx);
+
+    let w1 = cx.add_window(|_, cx| {
+        let editor = cx.new(Editor::new);
+        Workspace::new(editor, cx)
+    });
+    let w2 = cx.add_window(|_, cx| {
+        let editor = cx.new(Editor::new);
+        Workspace::new(editor, cx)
+    });
+
+    w1.update(cx, |ws, _, cx| {
+        ws.editor().update(cx, |e, _| {
+            e.switch_to_doc(make_document("win1.rs".into(), None, "fn one() {}\n"));
+        });
+    })
+    .unwrap();
+    w2.update(cx, |ws, _, cx| {
+        ws.editor().update(cx, |e, _| {
+            e.switch_to_doc(make_document("win2.rs".into(), None, "fn two() {}\n"));
+        });
+    })
+    .unwrap();
+
+    assert_eq!(cx.read(crate::workspace::workspace_window_count), 2);
+
+    // Closing the sole buffer in Window 1 closes only Window 1; Macros stays running.
+    w1.update(cx, |ws, _, cx| {
+        ws.editor().update(cx, |e, cx| {
+            let pane = e.selected_pane;
+            e.pane_header_close(pane, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        quit_count(cx),
+        base_quits,
+        "closing Window 1's last buffer must not quit Macros while Window 2 is open"
+    );
+    assert_eq!(
+        cx.read(crate::workspace::workspace_window_count),
+        1,
+        "Window 1 should have closed, leaving Window 2"
+    );
+
+    // Now closing the sole buffer in Window 2 (the last remaining window) quits Macros.
+    w2.update(cx, |ws, _, cx| {
+        ws.editor().update(cx, |e, cx| {
+            let pane = e.selected_pane;
+            e.pane_header_close(pane, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        quit_count(cx),
+        base_quits + 1,
+        "closing the last buffer in the last window must quit Macros"
+    );
+}

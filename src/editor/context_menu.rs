@@ -1704,7 +1704,7 @@ impl Editor {
                 if name == self.active.name {
                     self.pane_header_close(self.selected_pane, cx);
                 } else if self.doc(&name).is_some_and(buffers::doc_needs_kill_confirm) {
-                    self.kill_buffer_named_confirming(&name, cx);
+                    self.kill_buffer_and_window_named_confirming(&name, cx);
                 } else {
                     self.close_empty_panes_showing_buffer(&name);
                     self.kill_buffer_named(&name, cx);

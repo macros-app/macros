@@ -2971,18 +2971,18 @@ mod startup_buffer {
             reenable.commands
         );
 
-        // `welcome-dismiss` (`q`) kills `*welcome*` and opens the configured `startup-buffer`.
+        // `welcome-dismiss` (`q`) opens the configured `startup-buffer` and kills `*welcome*`.
         let dismiss_prose = engine.eval("(welcome-dismiss)").unwrap();
         assert!(
             dismiss_prose
                 .commands
                 .iter()
-                .any(|c| matches!(c, EditorCommand::KillBuffer))
+                .any(|c| matches!(c, EditorCommand::KillBufferNamed(n) if n == "*welcome*"))
                 && dismiss_prose.commands.iter().any(|c| matches!(
                     c,
                     EditorCommand::Prose(crate::prose::cmd::ProseCmd::NewEmpty)
                 )),
-            "welcome-dismiss with prose should kill *welcome* and open Writer: {:?}",
+            "welcome-dismiss with prose should open Writer and kill *welcome*: {:?}",
             dismiss_prose.commands
         );
 

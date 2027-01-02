@@ -2372,7 +2372,15 @@ impl Editor {
             | TitlebarTabTarget::LocalProxy {
                 full_name: name, ..
             } => {
-                self.kill_buffer_named_confirming(name, cx);
+                if name == &self.active.name {
+                    self.pane_header_close(self.selected_pane, cx);
+                } else if self.doc(name).is_some_and(buffers::doc_needs_kill_confirm) {
+                    self.kill_buffer_and_window_named_confirming(name, cx);
+                } else {
+                    self.close_empty_panes_showing_buffer(name);
+                    self.kill_buffer_named(name, cx);
+                    self.sync_tab_groups();
+                }
             }
             TitlebarTabTarget::RemoteTabGroup { alias, group_id } => {
                 self.multiplexer_close_remote_tab_group(alias, *group_id, cx);
@@ -4214,17 +4222,15 @@ mod tests {
         });
         let ed = cx.new(Editor::new);
         ed.update(cx, |e, cx| {
-            // 1. After closing all normal buffers, only special buffers remain
-            //    (`*scratch*` and `*Messages*`) and the title bar has no tabs.
+            // 1. When only special buffers are visible (`*scratch*` / `*Messages*`),
+            //    the title bar has no tabs and clicking "+" reuses the sole workspace
+            //    tab in place instead of stranding the special buffer as its own tab.
             e.switch_to_doc(make_document("main.rs".into(), None, ""));
-            e.kill_buffer(cx);
+            e.kill_active_buffer(cx);
             assert_eq!(e.workspace_tabs.len(), 1);
             assert_ne!(doc_tab_tier(&e.active), BufferTabTier::Primary);
             assert!(e.titlebar_tabs().is_empty());
 
-            // Clicking "+" while on `*scratch*` (or `*Messages*` / `*Help*`)
-            // reuses the sole workspace tab in place instead of stranding the
-            // special buffer as its own tab alongside the new terminal.
             e.switch_to_buffer("*scratch*", cx);
             e.new_workspace_tab(cx);
             assert_eq!(e.workspace_tabs.len(), 1);
@@ -4257,11 +4263,12 @@ mod tests {
                 .collect();
             assert_eq!(two_labels, vec!["zsh · macros", "zsh · macros<2>"]);
 
-            // 3. Killing the active tab's buffer so that tab falls back to a
-            //    special buffer never surfaces that special buffer as a tab;
-            //    clicking "+" from it reuses that tab slot cleanly.
+            // 3. Closing the active tab's buffer closes its tab group cleanly and
+            //    switches back to `zsh · macros` instead of dropping into `*scratch*`
+            //    or `*Messages*`; clicking "+" then opens a fresh second tab.
             e.kill_buffer(cx);
-            assert_ne!(doc_tab_tier(&e.active), BufferTabTier::Primary);
+            assert_eq!(e.workspace_tabs.len(), 1);
+            assert_eq!(e.active.name, "zsh · macros");
             let after_kill: Vec<String> = e
                 .titlebar_tabs()
                 .into_iter()

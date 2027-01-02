@@ -1549,9 +1549,10 @@ impl Editor {
         }
     }
 
-    /// Kill `name` outright and close any split pane(s) displaying it (leaving
-    /// at least one pane per workspace tab). Closing split panes first avoids
-    /// putting a replacement buffer into the pane before removing it.
+    /// Kill `name` outright and close any split pane(s) displaying it. When
+    /// `name` is the active buffer, cascades cleanly (collapsing the pane,
+    /// closing the tab group, or closing the window / Macros) instead of
+    /// dropping into `*scratch*` or `*Messages*`.
     pub(in crate::editor) fn kill_buffer_and_window_named(
         &mut self,
         name: &str,
@@ -1561,26 +1562,73 @@ impl Editor {
             return;
         }
         self.close_panes_showing_buffer(name, cx);
-        self.kill_buffer_named(name, cx);
+        if name == self.active.name {
+            self.close_active_buffer_cascade(cx);
+        } else {
+            self.close_empty_panes_showing_buffer(name);
+            self.kill_buffer_named(name, cx);
+            self.sync_tab_groups();
+        }
     }
 
-    /// `C-x k`: kill the active buffer (confirming first if it's a modified
-    /// file buffer), then show the most-recent other buffer (or a fresh scratch).
-    pub(in crate::editor) fn kill_buffer(&mut self, cx: &mut Context<Self>) {
-        if self.kill_needs_confirm() {
-            self.open_confirm(
-                "Buffer modified; kill anyway?",
-                PendingAction::KillBuffer(self.active.name.clone()),
-                cx,
-            );
+    /// Close the current Macros window when other windows remain open, or quit
+    /// Macros when this is the last window — running the standard save-changes
+    /// confirmation flow if any remaining buffer is modified.
+    pub(in crate::editor) fn close_window_or_quit(&mut self, cx: &mut Context<Self>) {
+        if crate::workspace::workspace_window_count(cx) <= 1 {
+            self.confirm_quit(cx);
+        } else if self.any_modified() {
+            self.confirm_close_window(cx);
         } else {
-            self.kill_active_buffer(cx);
+            crate::workspace::begin_window_close(cx.entity_id(), cx);
+            self.finish_quit(false, cx);
+        }
+    }
+
+    /// Whether an unattached real (`Primary`) buffer exists on the active
+    /// workspace's host domain (not currently shown in any other pane).
+    pub(in crate::editor) fn has_unattached_real_buffer_on_active_host(
+        &self,
+        exclude_pane: Option<usize>,
+    ) -> bool {
+        let active_ws_host = self
+            .active_workspace_host()
+            .remote_alias()
+            .map(str::to_string);
+        self.inactive.iter().any(|doc| {
+            doc.remote.as_deref().map(|r| r.host_alias.as_str()) == active_ws_host.as_deref()
+                && Self::is_real_buffer_doc(doc)
+                && !self.buffer_in_any_other_pane(exclude_pane, &doc.name)
+        })
+    }
+
+    /// `C-x k` / pane close: kill the active buffer (confirming first if it's a
+    /// modified file/grid buffer), then reveal the pane's previous real buffer,
+    /// collapse the split pane, close the tab group, or close Macros rather
+    /// than dropping into `*scratch*` / `*Messages*`.
+    pub(in crate::editor) fn kill_buffer(&mut self, cx: &mut Context<Self>) {
+        let pane_id = self.selected_pane;
+        let has_pane_prev = !super::super::panes::is_dired_file_tree_doc(&self.active)
+            && self.pane_previous_buffer(pane_id).is_some();
+        if self.kill_needs_confirm() {
+            let name = self.active.name.clone();
+            let action = if has_pane_prev {
+                PendingAction::KillBuffer(name)
+            } else if self.layout.leaves().len() >= 2 {
+                PendingAction::KillBufferAndWindow(name)
+            } else {
+                PendingAction::CloseActiveBuffer(name)
+            };
+            self.open_confirm("Buffer modified; kill anyway?", action, cx);
+        } else {
+            self.close_active_buffer_cascade(cx);
         }
     }
 
     /// Kill the active buffer *and* close its window (Emacs `kill-buffer-and-
     /// window`), confirming first if it's a modified file buffer. With a sole
-    /// window, the buffer is killed and `delete_window` just declines.
+    /// window, cascades to closing the tab group or Macros instead of stranding
+    /// the pane on `*scratch*` / `*Messages*`.
     pub(in crate::editor) fn kill_buffer_and_window(&mut self, cx: &mut Context<Self>) {
         if self.kill_needs_confirm() {
             self.open_confirm(
@@ -1589,8 +1637,33 @@ impl Editor {
                 cx,
             );
         } else {
-            self.kill_active_buffer(cx);
-            self.delete_window(cx);
+            self.kill_active_buffer_and_window_unconfirmed(cx);
+        }
+    }
+
+    /// Unconfirmed body of [`Self::kill_buffer_and_window`]: always collapses a
+    /// split pane even if the pane has previous history; on a sole pane, runs
+    /// the normal close cascade (tab group → window / Macros).
+    pub(in crate::editor) fn kill_active_buffer_and_window_unconfirmed(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        if self.layout.leaves().len() >= 2 {
+            let killed = self.active.name.clone();
+            let pane_id = self.selected_pane;
+            self.close_pane_if_not_sole(pane_id, cx);
+            if self.active.name == killed {
+                self.close_active_buffer_cascade(cx);
+                return;
+            }
+            self.close_empty_panes_showing_buffer(&killed);
+            if !matches!(killed.as_str(), "*scratch*" | "*Messages*") && self.has_buffer(&killed) {
+                self.kill_buffer_named(&killed, cx);
+            }
+            self.sync_tab_groups();
+            cx.notify();
+        } else {
+            self.close_active_buffer_cascade(cx);
         }
     }
 
@@ -1752,7 +1825,7 @@ impl Editor {
                 .filter(|p| p.buffer == from)
                 .map(|p| p.id)
                 .collect();
-            let mut dead_remote_panes: Vec<usize> = Vec::new();
+            let mut dead_panes: Vec<usize> = Vec::new();
             for id in matching_ids {
                 let prev = {
                     let ws_panes = &self.workspace_tabs[idx].panes;
@@ -1765,6 +1838,7 @@ impl Editor {
                                     && self.doc(name).is_some_and(|d| {
                                         d.remote.as_deref().map(|r| r.host_alias.as_str())
                                             == ws_host.as_deref()
+                                            && Self::is_real_buffer_doc(d)
                                     })
                                     && !ws_panes
                                         .iter()
@@ -1781,6 +1855,7 @@ impl Editor {
                     None => {
                         let fallback_matches = self.doc(fallback_buffer).is_some_and(|d| {
                             d.remote.as_deref().map(|r| r.host_alias.as_str()) == ws_host.as_deref()
+                                && Self::is_real_buffer_doc(d)
                         });
                         if fallback_matches {
                             Some((fallback_buffer.to_string(), fallback_point))
@@ -1790,6 +1865,7 @@ impl Editor {
                                     d.name != from
                                         && d.remote.as_deref().map(|r| r.host_alias.as_str())
                                             == ws_host.as_deref()
+                                        && Self::is_real_buffer_doc(d)
                                 })
                                 .map(|d| (d.name.clone(), d.selected_range.end))
                         }
@@ -1807,13 +1883,11 @@ impl Editor {
                         pane.scroll = px(0.0);
                         pane.ephemeral_initial = false;
                     }
-                } else if ws_host.is_some() {
-                    dead_remote_panes.push(id);
+                } else {
+                    dead_panes.push(id);
                 }
             }
-            if !dead_remote_panes.is_empty()
-                && self.remove_inactive_workspace_panes(idx, &dead_remote_panes)
-            {
+            if !dead_panes.is_empty() && self.remove_inactive_workspace_panes(idx, &dead_panes) {
                 continue;
             }
             idx += 1;
