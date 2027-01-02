@@ -37,9 +37,13 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             let value = lock_recover(&opts).get(&key).cloned();
             match value {
                 None => SchemeValue::Bool(false),
-                Some(crate::settings::OptionValue::Secret(r)) => r
-                    .resolve()
-                    .map_or(SchemeValue::Bool(false), SchemeValue::String),
+                Some(crate::settings::OptionValue::Secret(r)) => r.resolve().map_or(
+                    SchemeValue::Bool(false),
+                    |s| SchemeValue::String(crate::util::trim_trailing_line_breaks(&s).to_string()),
+                ),
+                Some(crate::settings::OptionValue::Str(s)) => {
+                    SchemeValue::String(crate::util::trim_trailing_line_breaks(&s).to_string())
+                }
                 Some(v) => option_to_steelval(&v),
             }
         });
@@ -107,9 +111,9 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                             .and_then(serde_json::Number::from_f64)
                             .map(serde_json::Value::Number),
                         crate::plugins::PluginOptionKind::String
-                        | crate::plugins::PluginOptionKind::Enum => {
-                            Some(serde_json::Value::String(default_str))
-                        }
+                        | crate::plugins::PluginOptionKind::Enum => Some(serde_json::Value::String(
+                            crate::util::trim_trailing_line_breaks(&default_str).to_string(),
+                        )),
                         crate::plugins::PluginOptionKind::Secret => None,
                     }
                 };

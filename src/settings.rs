@@ -496,13 +496,13 @@ fn coerce(
             _ => return None,
         })?),
         Kind::Str => OptionValue::Str(match raw {
-            OptionValue::Str(s) => s.clone(),
+            OptionValue::Str(s) => crate::util::trim_trailing_line_breaks(s).to_string(),
             OptionValue::Bool(b) => b.to_string(),
             OptionValue::Int(i) => i.to_string(),
             OptionValue::Float(f) => f.to_string(),
             // A symbol coerces to its text; a list/hash can't sensibly become a
             // scalar string option — drop it (keep the default).
-            OptionValue::Symbol(s) => s.clone(),
+            OptionValue::Symbol(s) => crate::util::trim_trailing_line_breaks(s).to_string(),
             _ => return None,
         }),
         Kind::List => match raw {
@@ -596,7 +596,12 @@ impl Settings {
                 Some(v) => v,
                 None => return,
             },
-            None => value,
+            None => match value {
+                OptionValue::Str(s) => {
+                    OptionValue::Str(crate::util::trim_trailing_line_breaks(&s).to_string())
+                }
+                other => other,
+            },
         };
         self.values.insert(key, stored);
     }
@@ -1609,5 +1614,30 @@ mod tests {
         // Sub-4px terminal size falls back to editor size.
         s.set("terminal-font-size".into(), OptionValue::Float(2.0));
         assert_eq!(s.effective_terminal_font_size(14.0), 14.0);
+    }
+
+    #[test]
+    fn string_options_strip_trailing_line_breaks() {
+        let mut s = Settings::default();
+        s.set(
+            "macros-analytics-zone-id".into(),
+            OptionValue::Str("zone-123\r\n".into()),
+        );
+        assert!(matches!(
+            s.get_raw("macros-analytics-zone-id"),
+            Some(OptionValue::Str(v)) if v == "zone-123"
+        ));
+
+        s.set("font-family".into(), OptionValue::Str("Lilex\n".into()));
+        assert_eq!(s.font().family.as_ref(), "Lilex");
+
+        s.set(
+            "custom-spaces".into(),
+            OptionValue::Str(" keep \u{2028}".into()),
+        );
+        assert!(matches!(
+            s.get_raw("custom-spaces"),
+            Some(OptionValue::Str(v)) if v == " keep "
+        ));
     }
 }

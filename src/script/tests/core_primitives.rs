@@ -1808,6 +1808,48 @@ fn get_option_reads_published_values() {
 }
 
 #[test]
+fn get_option_strips_trailing_line_breaks() {
+    use crate::settings::OptionValue;
+    let (engine, _rx) = ScriptEngine::new();
+    let mut opts = std::collections::HashMap::new();
+    opts.insert(
+        "plugin-zone-id".to_string(),
+        OptionValue::Str("abc123\n".to_string()),
+    );
+    opts.insert(
+        "plugin-crlf".to_string(),
+        OptionValue::Str("xyz789\r\n\n".to_string()),
+    );
+    opts.insert(
+        "plugin-unicode-sep".to_string(),
+        OptionValue::Str("val\u{2028}\u{2029}".to_string()),
+    );
+    opts.insert(
+        "plugin-with-space".to_string(),
+        OptionValue::Str(" keep space \n".to_string()),
+    );
+    engine.set_options(opts);
+
+    let v = |src: &str| engine.eval(src).unwrap().value;
+    assert_eq!(
+        v(r#"(get-option "plugin-zone-id")"#).as_deref(),
+        Some("\"abc123\"")
+    );
+    assert_eq!(
+        v(r#"(get-option "plugin-crlf")"#).as_deref(),
+        Some("\"xyz789\"")
+    );
+    assert_eq!(
+        v(r#"(get-option "plugin-unicode-sep")"#).as_deref(),
+        Some("\"val\"")
+    );
+    assert_eq!(
+        v(r#"(get-option "plugin-with-space")"#).as_deref(),
+        Some("\" keep space \"")
+    );
+}
+
+#[test]
 fn bind_key_accepts_string_and_procedure() {
     let (engine, _rx) = ScriptEngine::new();
     // bind-key lives in the bundled core.scm — load the standard library.

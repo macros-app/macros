@@ -422,7 +422,9 @@ pub fn option_to_json(val: &OptionValue) -> Option<serde_json::Value> {
         OptionValue::Bool(b) => Some(serde_json::Value::Bool(*b)),
         OptionValue::Int(i) => Some(serde_json::Value::Number((*i).into())),
         OptionValue::Float(f) => serde_json::Number::from_f64(*f).map(serde_json::Value::Number),
-        OptionValue::Str(s) | OptionValue::Symbol(s) => Some(serde_json::Value::String(s.clone())),
+        OptionValue::Str(s) | OptionValue::Symbol(s) => Some(serde_json::Value::String(
+            crate::util::trim_trailing_line_breaks(s).to_string(),
+        )),
         // Only the (host, user, port) reference is persisted — never the secret.
         OptionValue::Secret(r) => Some(serde_json::json!({
             "$secret": {
@@ -445,7 +447,9 @@ pub fn json_to_option(val: &serde_json::Value) -> Option<OptionValue> {
                 n.as_f64().map(OptionValue::Float)
             }
         }
-        serde_json::Value::String(s) => Some(OptionValue::Str(s.clone())),
+        serde_json::Value::String(s) => Some(OptionValue::Str(
+            crate::util::trim_trailing_line_breaks(s).to_string(),
+        )),
         serde_json::Value::Object(map) => {
             let inner = map.get("$secret")?.as_object()?;
             let host = inner.get("host")?.as_str()?.to_string();
@@ -716,5 +720,14 @@ mod tests {
             explicit.options.get("mode-line-position"),
             Some(&serde_json::Value::String("top".into()))
         );
+    }
+
+    #[test]
+    fn json_option_strips_trailing_line_breaks() {
+        let loaded = json_to_option(&serde_json::Value::String("zone-abc\r\n".into()));
+        assert!(matches!(loaded, Some(OptionValue::Str(s)) if s == "zone-abc"));
+
+        let saved = option_to_json(&OptionValue::Str("zone-def\n".into()));
+        assert_eq!(saved, Some(serde_json::Value::String("zone-def".into())));
     }
 }

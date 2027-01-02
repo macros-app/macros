@@ -69,6 +69,18 @@ pub(crate) fn single_line(s: &str) -> String {
     out
 }
 
+/// Whether `c` is a line-break character (LF, CR, or Unicode line/paragraph
+/// separator).
+pub(crate) fn is_line_break(c: char) -> bool {
+    matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}')
+}
+
+/// Strip trailing line-break characters (`\r`, `\n`, U+2028, U+2029) while
+/// preserving intentional spaces and any earlier content.
+pub(crate) fn trim_trailing_line_breaks(s: &str) -> &str {
+    s.trim_end_matches(is_line_break)
+}
+
 /// Fast non-cryptographic content fingerprint (auto-revert, sidecar names).
 pub(crate) fn content_hash(bytes: &[u8]) -> u64 {
     use std::hash::Hasher;

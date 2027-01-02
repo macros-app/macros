@@ -707,7 +707,9 @@ pub fn json_to_plugin_option_value(
             _ => None,
         },
         PluginOptionKind::String | PluginOptionKind::Enum => match val {
-            serde_json::Value::String(s) => Some(OptionValue::Str(s.clone())),
+            serde_json::Value::String(s) => Some(OptionValue::Str(
+                crate::util::trim_trailing_line_breaks(s).to_string(),
+            )),
             serde_json::Value::Number(n) => Some(OptionValue::Str(n.to_string())),
             serde_json::Value::Bool(b) => Some(OptionValue::Str(b.to_string())),
             _ => None,
