@@ -530,9 +530,20 @@ impl Editor {
         if self.minibuffer.is_none() {
             return Handled::No;
         }
-        let evil_escape = ks.key == "escape" && self.evil != EvilState::Disabled;
+        let close_sheet = self.is_close_confirm_sheet();
+        let evil_escape = ks.key == "escape" && (self.evil != EvilState::Disabled || close_sheet);
         if (ks.modifiers.control && ks.key == "g") || evil_escape {
             self.mb_abort(cx);
+            cx.stop_propagation();
+        } else if close_sheet && ks.modifiers.control && !ks.modifiers.alt && ks.key == "n" {
+            self.close_confirm_move(1, cx);
+            cx.stop_propagation();
+        } else if close_sheet
+            && ((ks.modifiers.control && !ks.modifiers.alt && ks.key == "p")
+                || (ks.key == "tab" && ks.modifiers.shift)
+                || ks.key == "backtab")
+        {
+            self.close_confirm_move(-1, cx);
             cx.stop_propagation();
         } else if ks.key == "enter" || ks.key == "return" {
             // Plain `enter` normally triggers the `Newline` action before
@@ -542,6 +553,11 @@ impl Editor {
             // OS IME and insert a literal newline into the prompt.
             if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
                 self.mb_submit(cx);
+            }
+            cx.stop_propagation();
+        } else if close_sheet {
+            if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+                self.close_confirm_shortcut(&ks.key, cx);
             }
             cx.stop_propagation();
         } else if self.is_isearch() && ks.modifiers.control && ks.key == "s" {

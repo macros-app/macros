@@ -96,6 +96,7 @@ impl Minibuffer {
             sticky: false,
             secret: None,
             on_cancel: None,
+            confirm_selected: 0,
         }
     }
 
@@ -185,6 +186,205 @@ impl Editor {
         })
     }
 
+    /// Snapshot of the top confirmation sheet when closing a modified buffer,
+    /// closing a dirty window, or quitting with unsaved buffers (`None` for all
+    /// other minibuffer prompts).
+    pub fn close_confirm_sheet_view(&self) -> Option<CloseConfirmSheetView> {
+        let mb = self.minibuffer.as_ref()?;
+        if let MinibufferPurpose::QuitSave { closing_window, .. } = mb.purpose {
+            let names = self.modified_buffer_names();
+            let (title, subtitle) = match names.as_slice() {
+                [only] => (
+                    if closing_window {
+                        format!("Save changes to \"{only}\" before closing this window?")
+                    } else {
+                        format!("Save changes to \"{only}\" before quitting?")
+                    },
+                    if closing_window {
+                        "Unsaved changes will be lost if closed without saving.".to_string()
+                    } else {
+                        "Unsaved changes will be lost if you quit without saving.".to_string()
+                    },
+                ),
+                [] => (
+                    if closing_window {
+                        "Save modified buffers before closing this window?".to_string()
+                    } else {
+                        "Save modified buffers before quitting?".to_string()
+                    },
+                    "Unsaved changes will be lost if closed without saving.".to_string(),
+                ),
+                many => (
+                    if closing_window {
+                        format!(
+                            "Save changes to {} modified buffers before closing this window?",
+                            many.len()
+                        )
+                    } else {
+                        format!(
+                            "Save changes to {} modified buffers before quitting?",
+                            many.len()
+                        )
+                    },
+                    format!("Modified: {}", many.join(", ")),
+                ),
+            };
+            let items = build_quit_confirm_items(&names, closing_window, mb.confirm_selected);
+            return Some(CloseConfirmSheetView {
+                title,
+                subtitle,
+                items,
+            });
+        }
+        let (buf_name, is_remote) = close_confirm_target(&mb.purpose)?;
+        let can_save = !is_remote && self.doc_can_save_directly(buf_name);
+        let items = build_close_confirm_items(buf_name, is_remote, can_save, mb.confirm_selected);
+        let title = if can_save {
+            format!("Save changes to \"{buf_name}\" before closing?")
+        } else if is_remote {
+            format!("Close modified remote buffer \"{buf_name}\"?")
+        } else {
+            format!("Close modified buffer \"{buf_name}\"?")
+        };
+        let subtitle = if can_save {
+            "Unsaved changes will be lost if closed without saving.".to_string()
+        } else if is_remote {
+            "Unsaved changes on the remote host will be discarded if closed.".to_string()
+        } else {
+            "Unsaved changes in this buffer will be lost if closed.".to_string()
+        };
+        Some(CloseConfirmSheetView {
+            title,
+            subtitle,
+            items,
+        })
+    }
+
+    /// Whether the active minibuffer is a close/quit confirmation presented in
+    /// the top confirmation sheet.
+    pub(super) fn is_close_confirm_sheet(&self) -> bool {
+        self.minibuffer.as_ref().is_some_and(|mb| {
+            close_confirm_target(&mb.purpose).is_some()
+                || matches!(mb.purpose, MinibufferPurpose::QuitSave { .. })
+        })
+    }
+
+    /// Move the highlighted row in the top close-confirmation sheet by `delta`
+    /// (wrapping across the action rows).
+    pub(super) fn close_confirm_move(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let count = self
+            .close_confirm_sheet_view()
+            .map(|v| v.items.len())
+            .unwrap_or(0);
+        if count == 0 {
+            return;
+        }
+        if let Some(mb) = self.minibuffer.as_mut() {
+            let cur = mb.confirm_selected.min(count - 1) as isize;
+            mb.confirm_selected = (cur + delta).rem_euclid(count as isize) as usize;
+            cx.notify();
+        }
+    }
+
+    /// Trigger a direct single-key shortcut (`s`, `d`, `c`, or `y`/`n`) while
+    /// the close-confirmation sheet is open.
+    pub(super) fn close_confirm_shortcut(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(view) = self.close_confirm_sheet_view() else {
+            return;
+        };
+        let is_quit = self
+            .minibuffer
+            .as_ref()
+            .is_some_and(|mb| matches!(mb.purpose, MinibufferPurpose::QuitSave { .. }));
+        let target = match key.to_ascii_lowercase().as_str() {
+            "s" => Some(CloseConfirmAction::SaveAndClose),
+            "d" => Some(CloseConfirmAction::DiscardAndClose),
+            "c" => Some(CloseConfirmAction::Cancel),
+            "y" => Some(if is_quit {
+                CloseConfirmAction::SaveAndClose
+            } else {
+                CloseConfirmAction::DiscardAndClose
+            }),
+            "n" => Some(if is_quit {
+                CloseConfirmAction::DiscardAndClose
+            } else {
+                CloseConfirmAction::Cancel
+            }),
+            _ => None,
+        };
+        if let Some(choice) = target
+            && view.items.iter().any(|it| it.action == choice)
+        {
+            self.close_confirm_pick(choice, cx);
+        }
+    }
+
+    /// Execute `choice` from the top close-confirmation sheet (mouse click or
+    /// keyboard selection).
+    pub fn close_confirm_pick(&mut self, choice: CloseConfirmAction, cx: &mut Context<Self>) {
+        let Some(mb) = self.minibuffer.take() else {
+            return;
+        };
+        cx.notify();
+        match mb.purpose {
+            MinibufferPurpose::Confirm(pending) => {
+                self.execute_close_confirm(choice, pending, cx);
+            }
+            MinibufferPurpose::QuitSave { relaunch, .. } => {
+                match choice {
+                    CloseConfirmAction::SaveAndClose => {
+                        if self.save_all_modified(true, cx) {
+                            self.finish_quit(relaunch, cx);
+                        }
+                    }
+                    CloseConfirmAction::DiscardAndClose => {
+                        self.finish_quit(relaunch, cx);
+                    }
+                    CloseConfirmAction::Cancel => {
+                        self.echo("Cancelled", cx);
+                    }
+                }
+                self.resume_grammar_prompt(cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Dismiss the top close-confirmation sheet without closing the buffer.
+    pub fn close_confirm_cancel(&mut self, cx: &mut Context<Self>) {
+        self.mb_abort(cx);
+    }
+
+    fn execute_close_confirm(
+        &mut self,
+        choice: CloseConfirmAction,
+        pending: PendingAction,
+        cx: &mut Context<Self>,
+    ) {
+        match choice {
+            CloseConfirmAction::Cancel => {
+                self.echo("Cancelled", cx);
+            }
+            CloseConfirmAction::DiscardAndClose => {
+                self.perform(pending, cx);
+            }
+            CloseConfirmAction::SaveAndClose => {
+                let target_name = match &pending {
+                    PendingAction::KillBuffer(name)
+                    | PendingAction::KillBufferAndWindow(name)
+                    | PendingAction::KillBufferAndWindowNamed(name) => Some(name.clone()),
+                    _ => None,
+                };
+                if let Some(name) = target_name
+                    && self.save_buffer_named_sync(&name, cx)
+                {
+                    self.perform(pending, cx);
+                }
+            }
+        }
+        self.resume_grammar_prompt(cx);
+    }
+
     pub(super) fn open_minibuffer(
         &mut self,
         prompt: &str,
@@ -248,6 +448,10 @@ impl Editor {
 
     /// Browse minibuffer history (see [`MinibufferHistory::step`]).
     pub(super) fn mb_history(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.is_close_confirm_sheet() {
+            self.close_confirm_move(delta, cx);
+            return;
+        }
         if self.mb_is_secret() {
             return;
         }
@@ -288,6 +492,9 @@ impl Editor {
     }
 
     pub(super) fn mb_insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.is_close_confirm_sheet() {
+            return;
+        }
         let (line, more) = single_line(text);
         if line.is_empty() {
             return;
@@ -341,6 +548,9 @@ impl Editor {
     }
 
     pub(super) fn mb_backspace(&mut self, cx: &mut Context<Self>) {
+        if self.is_close_confirm_sheet() {
+            return;
+        }
         if self.minibuffer.as_mut().is_some_and(Minibuffer::backspace) {
             cx.notify();
         }
@@ -389,6 +599,9 @@ impl Editor {
     }
 
     pub(super) fn mb_delete(&mut self, cx: &mut Context<Self>) {
+        if self.is_close_confirm_sheet() {
+            return;
+        }
         if self.minibuffer.as_mut().is_some_and(Minibuffer::delete) {
             cx.notify();
         }
@@ -536,6 +749,10 @@ impl Editor {
 
     /// `TAB`: complete the input against the candidate set for this read.
     pub(super) fn mb_complete(&mut self, cx: &mut Context<Self>) {
+        if self.is_close_confirm_sheet() {
+            self.close_confirm_move(1, cx);
+            return;
+        }
         let Some((input, eval)) = self.minibuffer.as_ref().map(|mb| {
             let eval = matches!(mb.purpose, MinibufferPurpose::EvalExpression);
             (mb.input.clone(), eval)
@@ -586,6 +803,16 @@ impl Editor {
 
     /// `RET`: finish the read and act on the input.
     pub(super) fn mb_submit(&mut self, cx: &mut Context<Self>) {
+        if self.is_close_confirm_sheet() {
+            if let Some(choice) = self
+                .close_confirm_sheet_view()
+                .and_then(|v| v.items.into_iter().find(|it| it.selected))
+                .map(|it| it.action)
+            {
+                self.close_confirm_pick(choice, cx);
+            }
+            return;
+        }
         let Some(mb) = self.minibuffer.take() else {
             return;
         };
@@ -662,7 +889,7 @@ impl Editor {
                     self.echo("Cancelled", cx);
                 }
             }
-            MinibufferPurpose::QuitSave { relaunch } => match input.as_str() {
+            MinibufferPurpose::QuitSave { relaunch, .. } => match input.as_str() {
                 "yes" | "y" => {
                     // A failed write aborts the quit — the error echo would never
                     // be seen otherwise, and the unsaved buffer would be lost.
@@ -844,6 +1071,146 @@ impl Editor {
     }
 
     // --- kill-buffer / quit ----------------------------------------------
+}
+
+/// Extract `(buffer_name, is_remote)` when `purpose` is a modified-buffer
+/// close confirmation that should render in the top command-palette dropdown.
+fn close_confirm_target(purpose: &MinibufferPurpose) -> Option<(&str, bool)> {
+    match purpose {
+        MinibufferPurpose::Confirm(
+            PendingAction::KillBuffer(name)
+            | PendingAction::KillBufferAndWindow(name)
+            | PendingAction::KillBufferAndWindowNamed(name),
+        ) => Some((name.as_str(), false)),
+        MinibufferPurpose::Confirm(PendingAction::KillRemoteBuffer { full_name, .. }) => {
+            Some((full_name.as_str(), true))
+        }
+        _ => None,
+    }
+}
+
+/// Build the selection-annotated action list for the top quit / window-close
+/// confirmation sheet.
+fn build_quit_confirm_items(
+    modified_names: &[String],
+    closing_window: bool,
+    selected: usize,
+) -> Vec<CloseConfirmItem> {
+    let save_desc = match modified_names {
+        [only] if closing_window => format!("Save changes to {only} and close window"),
+        [only] => format!("Save changes to {only} and quit"),
+        _ if closing_window => "Save all modified buffers and close window".into(),
+        _ => "Save all modified buffers and quit".into(),
+    };
+    let mut items = vec![
+        CloseConfirmItem {
+            action: CloseConfirmAction::SaveAndClose,
+            label: if closing_window {
+                "Save and Close Window".into()
+            } else {
+                "Save and Quit".into()
+            },
+            description: save_desc,
+            shortcut: "S",
+            destructive: false,
+            selected: false,
+        },
+        CloseConfirmItem {
+            action: CloseConfirmAction::DiscardAndClose,
+            label: if closing_window {
+                "Discard Changes and Close Window".into()
+            } else {
+                "Discard Changes and Quit".into()
+            },
+            description: if closing_window {
+                "Close this window without saving".into()
+            } else {
+                "Quit Macros without saving".into()
+            },
+            shortcut: "D",
+            destructive: true,
+            selected: false,
+        },
+        CloseConfirmItem {
+            action: CloseConfirmAction::Cancel,
+            label: "Cancel".into(),
+            description: if closing_window {
+                "Keep this window open".into()
+            } else {
+                "Keep Macros open".into()
+            },
+            shortcut: "Esc",
+            destructive: false,
+            selected: false,
+        },
+    ];
+    let sel = selected.min(items.len() - 1);
+    items[sel].selected = true;
+    items
+}
+
+/// Build the selection-annotated action list for the top close-confirmation
+/// sheet.
+fn build_close_confirm_items(
+    buf_name: &str,
+    is_remote: bool,
+    can_save: bool,
+    selected: usize,
+) -> Vec<CloseConfirmItem> {
+    let mut items = Vec::with_capacity(3);
+    if can_save {
+        items.push(CloseConfirmItem {
+            action: CloseConfirmAction::SaveAndClose,
+            label: "Save and Close".into(),
+            description: format!("Save changes to {buf_name} and close"),
+            shortcut: "S",
+            destructive: false,
+            selected: false,
+        });
+        items.push(CloseConfirmItem {
+            action: CloseConfirmAction::DiscardAndClose,
+            label: "Discard Changes and Close".into(),
+            description: format!("Close {buf_name} without saving"),
+            shortcut: "D",
+            destructive: true,
+            selected: false,
+        });
+        items.push(CloseConfirmItem {
+            action: CloseConfirmAction::Cancel,
+            label: "Cancel".into(),
+            description: format!("Keep {buf_name} open"),
+            shortcut: "Esc",
+            destructive: false,
+            selected: false,
+        });
+    } else {
+        items.push(CloseConfirmItem {
+            action: CloseConfirmAction::Cancel,
+            label: "Cancel".into(),
+            description: format!("Keep {buf_name} open"),
+            shortcut: "Esc",
+            destructive: false,
+            selected: false,
+        });
+        items.push(CloseConfirmItem {
+            action: CloseConfirmAction::DiscardAndClose,
+            label: "Discard Changes and Close".into(),
+            description: if is_remote {
+                format!("Kill {buf_name} on remote host without saving")
+            } else {
+                format!("Close {buf_name} without saving")
+            },
+            shortcut: "D",
+            destructive: true,
+            selected: false,
+        });
+    }
+
+    if !items.is_empty() {
+        let sel = selected.min(items.len() - 1);
+        items[sel].selected = true;
+    }
+    items
 }
 
 /// Remove any line-break characters from `text`, preserving spaces verbatim.

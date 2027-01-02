@@ -1239,11 +1239,12 @@ impl Editor {
     /// window without resetting the answers already given.
     pub fn prompt_quit_save(&mut self, relaunch: bool, cx: &mut Context<Self>) {
         if self.any_modified() {
-            let listing = self.modified_buffer_names().join(", ");
-            self.echo(format!("Modified buffers: {listing}"), cx);
             self.open_minibuffer(
                 "Save modified buffers before quitting? (yes/no, C-g to cancel) ",
-                MinibufferPurpose::QuitSave { relaunch },
+                MinibufferPurpose::QuitSave {
+                    relaunch,
+                    closing_window: false,
+                },
                 "",
                 cx,
             );
@@ -1258,11 +1259,12 @@ impl Editor {
     /// `false` so the bare close is cancelled until the prompt resolves.
     pub fn confirm_close_window(&mut self, cx: &mut Context<Self>) -> bool {
         crate::workspace::begin_window_close(cx.entity_id(), cx);
-        let listing = self.modified_buffer_names().join(", ");
-        self.echo(format!("Modified buffers: {listing}"), cx);
         self.open_minibuffer(
             "Save modified buffers before closing this window? (yes/no, C-g to cancel) ",
-            MinibufferPurpose::QuitSave { relaunch: false },
+            MinibufferPurpose::QuitSave {
+                relaunch: false,
+                closing_window: true,
+            },
             "",
             cx,
         );
@@ -1415,6 +1417,85 @@ impl Editor {
                 let uri = document_uri(&self.active);
                 self.lsp_did_save(&uri);
                 self.run_hook("after-save-hook");
+                true
+            }
+            Err(err) => {
+                self.echo(format!("Save failed: {err}"), cx);
+                false
+            }
+        }
+    }
+
+    /// Whether `name` can be saved directly to disk without prompting for a new
+    /// file path (used by the close-confirmation command palette).
+    pub(in crate::editor) fn doc_can_save_directly(&self, name: &str) -> bool {
+        let Some(doc) = self.doc(name) else {
+            return false;
+        };
+        if doc.path.is_some() {
+            return true;
+        }
+        doc.grid
+            .as_ref()
+            .and_then(|g| g.xlsx.book.as_ref())
+            .is_some_and(|b| b.borrow().saves_whole(false))
+    }
+
+    /// Synchronously save a single named buffer (active or inactive) to disk.
+    /// Used by the "Save and Close" action in the close-confirmation palette.
+    pub(in crate::editor) fn save_buffer_named_sync(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.active.name == name {
+            let saved = self.save_active_sync(true, cx);
+            if saved {
+                self.reconcile_locks(cx);
+            }
+            return saved;
+        }
+        let Some(idx) = self.inactive.iter().position(|d| d.name == name) else {
+            return false;
+        };
+        if let Some(book) = self.inactive[idx]
+            .grid
+            .as_ref()
+            .and_then(|g| g.xlsx.book.clone())
+            && book.borrow().saves_whole(self.inactive[idx].path.is_some())
+        {
+            self.grid_commit_pending(cx);
+            let failed = self.grid_save_modified_books(true);
+            if !failed.is_empty() {
+                self.echo(format!("Save failed — {}", failed.join("; ")), cx);
+            }
+            let saved = failed.is_empty() && !self.inactive[idx].modified;
+            if saved {
+                self.reconcile_locks(cx);
+            }
+            return saved;
+        }
+        let Some(path) = self.inactive[idx].path.clone() else {
+            self.echo(format!("{name}: buffer is not visiting a file"), cx);
+            return false;
+        };
+        if crate::save::changed_on_disk(&path) {
+            let message = changed_on_disk_failure(name);
+            self.echo(format!("Not saved — {message}"), cx);
+            return false;
+        }
+        match self.inactive[idx]
+            .save_bytes()
+            .and_then(|b| crate::save::write_now(&path, &b))
+        {
+            Ok(()) => {
+                self.inactive[idx].mark_saved();
+                let saved_id = self.inactive[idx].id;
+                let uri = document_uri(&self.inactive[idx]);
+                self.multiplexer_host_on_buffer_updated(saved_id);
+                self.echo(format!("Wrote {name}"), cx);
+                self.lsp_did_save(&uri);
+                self.reconcile_locks(cx);
                 true
             }
             Err(err) => {

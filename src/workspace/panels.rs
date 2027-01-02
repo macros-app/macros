@@ -514,6 +514,278 @@ impl Workspace {
         }
         Some(col.into_any_element())
     }
+
+    /// Click-outside backdrop behind the top close-confirmation sheet.
+    pub(super) fn render_close_confirm_backdrop(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let dark = crate::glass::is_dark(cx.global::<Theme>().title_bar_bg());
+        let scrim = gpui::black().opacity(if dark { 0.24 } else { 0.12 });
+        gpui::deferred(
+            div()
+                .id("close-confirm-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(scrim)
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.editor
+                            .update(cx, |editor, cx| editor.close_confirm_cancel(cx));
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.editor
+                            .update(cx, |editor, cx| editor.close_confirm_cancel(cx));
+                        cx.stop_propagation();
+                    }),
+                ),
+        )
+        .priority(2)
+        .into_any_element()
+    }
+
+    /// Top confirmation sheet anchored below the title bar when closing a
+    /// modified buffer requires confirmation.
+    pub(super) fn render_close_confirm_sheet(
+        &self,
+        sheet: crate::editor::CloseConfirmSheetView,
+        top_offset: gpui::Pixels,
+        colors: Colors,
+        font: gpui::Font,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = cx.global::<Theme>();
+        let settings = cx.global::<crate::settings::Settings>();
+        let glass = settings.liquid_glass();
+        let dark = crate::glass::is_dark(colors.mode_line_bg);
+        let panel_bg = theme.color("completion-bg", colors.mode_line_bg);
+        let foreground = theme.foreground();
+        let dim = colors.dim;
+        let selected_bg = theme.color("completion-selected-bg", theme.color("region", panel_bg));
+        let selected_fg = theme.color("completion-selected-fg", foreground);
+        let danger_color = theme.color("error", gpui::hsla(0.0, 0.72, 0.62, 1.0));
+        let warning_color = theme.color("warning", colors.prompt_color);
+        let hairline = dim.opacity(if dark { 0.24 } else { 0.20 });
+        let keycap_bg = dim.opacity(if dark { 0.16 } else { 0.12 });
+        let row_hover_bg = if glass {
+            crate::glass::interactive_row_hover_bg(dim, dark)
+        } else {
+            dim.opacity(0.14).into()
+        };
+
+        // 1. Prompt header with unsaved dot + title/subtitle.
+        let header = div()
+            .w_full()
+            .px(px(14.))
+            .py(px(11.))
+            .border_b_1()
+            .border_color(hairline)
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(10.))
+            .child(
+                div()
+                    .mt(px(5.))
+                    .flex_none()
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(warning_color),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(foreground)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(SharedString::from(sheet.title)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(dim)
+                            .child(SharedString::from(sheet.subtitle)),
+                    ),
+            );
+
+        // 2. Selectable action rows.
+        let mut list = div().w_full().p(px(6.)).flex().flex_col().gap(px(2.));
+
+        for (idx, item) in sheet.items.into_iter().enumerate() {
+            let action = item.action;
+            let icon_path = match action {
+                crate::editor::CloseConfirmAction::SaveAndClose => "icons/file-text.svg",
+                crate::editor::CloseConfirmAction::DiscardAndClose => "icons/x.svg",
+                crate::editor::CloseConfirmAction::Cancel => "icons/rotate-cw.svg",
+            };
+            let label_color = if item.selected {
+                selected_fg
+            } else if item.destructive {
+                danger_color
+            } else {
+                foreground
+            };
+            let icon_color = if item.selected {
+                selected_fg
+            } else if item.destructive {
+                danger_color
+            } else if action == crate::editor::CloseConfirmAction::SaveAndClose {
+                colors.prompt_color
+            } else {
+                dim
+            };
+            let desc_color = if item.selected {
+                selected_fg.opacity(0.78)
+            } else {
+                dim
+            };
+            let badge_bg = if item.selected {
+                selected_fg.opacity(0.16)
+            } else {
+                keycap_bg
+            };
+            let badge_fg = if item.selected { selected_fg } else { dim };
+
+            let mut row = div()
+                .id(("close-confirm-item", idx))
+                .w_full()
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(7.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .cursor(gpui::CursorStyle::PointingHand)
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _ev, _window, cx| {
+                        this.editor
+                            .update(cx, |editor, cx| editor.close_confirm_pick(action, cx));
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(9.))
+                        .child(
+                            gpui::svg()
+                                .path(icon_path)
+                                .size(px(14.))
+                                .flex_none()
+                                .text_color(icon_color),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(label_color)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(SharedString::from(item.label)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(desc_color)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(SharedString::from(item.description)),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(badge_bg)
+                        .text_size(px(10.5))
+                        .text_color(badge_fg)
+                        .child(if item.selected {
+                            SharedString::from("↵")
+                        } else {
+                            SharedString::from(item.shortcut)
+                        }),
+                );
+
+            if item.selected {
+                row = row.bg(selected_bg);
+            } else {
+                row = row.hover(move |s| s.bg(row_hover_bg));
+            }
+            list = list.child(row);
+        }
+
+        let body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .font(font)
+            .on_scroll_wheel(|_ev, _window, cx| cx.stop_propagation())
+            .on_mouse_down(gpui::MouseButton::Left, |_ev, _window, cx| {
+                cx.stop_propagation();
+            })
+            .child(header)
+            .child(list);
+
+        let card = if glass {
+            crate::glass::floating_glass_panel(body, panel_bg, px(12.), dark)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .bg(panel_bg)
+                .border_1()
+                .border_color(dim.opacity(0.35))
+                .rounded(px(11.))
+                .shadow_lg()
+                .overflow_hidden()
+                .child(body)
+        };
+
+        gpui::deferred(
+            div()
+                .absolute()
+                .top(top_offset)
+                .left_0()
+                .right_0()
+                .px(px(16.))
+                .flex()
+                .justify_center()
+                .child(card.occlude().w(px(460.)).max_w_full()),
+        )
+        .priority(3)
+        .into_any_element()
+    }
 }
 
 #[cfg(test)]
@@ -686,5 +958,125 @@ mod tests {
             cx.notify();
         });
         assert!(has_bottom_status(&ws, vcx));
+    }
+
+    #[gpui::test]
+    fn close_confirm_sheet_renders_navigates_and_saves_or_discards(cx: &mut gpui::TestAppContext) {
+        crate::editor::test_context(cx);
+        let tmp =
+            std::env::temp_dir().join(format!("macros-close-confirm-sheet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("draft.txt");
+        std::fs::write(&file, "original\n").unwrap();
+
+        let (ws, vcx) = cx.add_window_view(|_, cx| {
+            cx.bind_keys(crate::editor::key_bindings());
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+        let editor = ws.read_with(vcx, |w, _| w.editor.clone());
+        editor.update(vcx, |ed, cx| ed.mark_config_loaded(cx));
+        let focus = editor.read_with(vcx, |e, _| e.focus_handle.clone());
+        vcx.update(|window, cx| window.focus(&focus, cx));
+        ws.update(vcx, |w, cx| {
+            w.visit_files(std::slice::from_ref(&file), cx);
+        });
+        vcx.run_until_parked();
+
+        // Modify the buffer and trigger close -> opens top confirmation sheet.
+        editor.update(vcx, |ed, cx| {
+            ed.run_menu_command(crate::script::EditorCommand::Insert("edited ".into()), cx);
+            ed.run_menu_command(crate::script::EditorCommand::KillBuffer, cx);
+        });
+        let _ = vcx.refresh();
+
+        let sheet = editor
+            .read_with(vcx, |ed, _| ed.close_confirm_sheet_view())
+            .expect("closing a modified file should open the top confirmation sheet");
+        assert!(sheet.title.contains("draft.txt"));
+        assert_eq!(sheet.items.len(), 3);
+        assert_eq!(
+            sheet.items[0].action,
+            crate::editor::CloseConfirmAction::SaveAndClose
+        );
+        assert!(sheet.items[0].selected);
+
+        // Down / Up move selection through the action rows.
+        vcx.simulate_keystrokes("down");
+        let after_down = editor
+            .read_with(vcx, |ed, _| ed.close_confirm_sheet_view())
+            .unwrap();
+        assert!(after_down.items[1].selected);
+        vcx.simulate_keystrokes("up");
+        let after_up = editor
+            .read_with(vcx, |ed, _| ed.close_confirm_sheet_view())
+            .unwrap();
+        assert!(after_up.items[0].selected);
+
+        // Render in both liquid-glass and flat modes without panicking.
+        for glass in [true, false] {
+            vcx.update(|_, cx| {
+                cx.update_global::<crate::settings::Settings, _>(|s, _| {
+                    s.set("liquid-glass".into(), OptionValue::Bool(glass));
+                });
+            });
+            let _ = vcx.refresh();
+        }
+
+        // Escape cancels and keeps the modified buffer open (even in pure Emacs mode).
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(editor.read_with(vcx, |ed, _| ed.close_confirm_sheet_view().is_none()));
+        assert!(editor.read_with(vcx, |ed, _| {
+            ed.titlebar_tabs().iter().any(|t| t.label == "draft.txt")
+        }));
+
+        // Re-open and press "d" shortcut -> immediately discards and closes.
+        editor.update(vcx, |ed, cx| {
+            ed.run_menu_command(crate::script::EditorCommand::KillBuffer, cx);
+        });
+        vcx.simulate_keystrokes("d");
+        vcx.run_until_parked();
+        assert!(editor.read_with(vcx, |ed, _| ed.close_confirm_sheet_view().is_none()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "original\n");
+
+        // Re-open the file, edit it, trigger close, and hit Enter immediately -> SaveAndClose.
+        ws.update(vcx, |w, cx| {
+            w.visit_files(std::slice::from_ref(&file), cx);
+        });
+        vcx.run_until_parked();
+        editor.update(vcx, |ed, cx| {
+            ed.run_menu_command(crate::script::EditorCommand::Insert("saved ".into()), cx);
+            ed.run_menu_command(crate::script::EditorCommand::KillBuffer, cx);
+        });
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(editor.read_with(vcx, |ed, _| ed.close_confirm_sheet_view().is_none()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "saved original\n");
+
+        // Native window close (`should_close_window`) with unsaved changes also opens
+        // the top confirmation sheet instead of the bottom minibuffer.
+        ws.update(vcx, |w, cx| {
+            w.visit_files(std::slice::from_ref(&file), cx);
+        });
+        vcx.run_until_parked();
+        editor.update(vcx, |ed, cx| {
+            ed.run_menu_command(crate::script::EditorCommand::Insert("dirty ".into()), cx);
+        });
+        let allow_close = ws.update(vcx, |w, cx| w.should_close_window(cx));
+        assert!(!allow_close, "native close with unsaved edits must confirm");
+        let _ = vcx.refresh();
+        let quit_sheet = editor
+            .read_with(vcx, |ed, _| ed.close_confirm_sheet_view())
+            .expect("native close should open the top confirmation sheet");
+        assert!(quit_sheet.title.contains("draft.txt"));
+        assert_eq!(quit_sheet.items.len(), 3);
+        assert_eq!(quit_sheet.items[0].label, "Save and Quit");
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(editor.read_with(vcx, |ed, _| ed.close_confirm_sheet_view().is_none()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
