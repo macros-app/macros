@@ -466,6 +466,7 @@
 (grid-bind-vim "helix-normal:grid-mode")
 (define-keys "helix-normal:grid-mode"
   '(("x" grid-select-rows)
+    ("shift-x" grid-select-rows)
     ("d" grid-cut)
     ;; `d` acts at once under helix, so `d d` / `d c` can't be reached: delete
     ;; rows and columns on `g d` / `g D` instead.

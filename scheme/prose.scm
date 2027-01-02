@@ -221,14 +221,17 @@
 (define-key "prose-text-mode" "ctrl-c ctrl-t" 'prose-toggle-view)
 
 ;; Evil / Helix normal-mode conveniences on top of standard Vim/Helix motions.
+;; `g l` is Helix's core goto-line-end motion, so bind `prose-cycle-lens` on
+;; `g L` under Helix instead of shadowing `g l`.
 (define (prose-bind-modal km)
   (define-keys km
     '(("] ]" prose-next-heading)
       ("[ [" prose-prev-heading)
       ("g o" prose-toggle-outline)
       ("g b" prose-toggle-toolbar)
-      ("g f" prose-cycle-focus)
-      ("g l" prose-cycle-lens))))
+      ("g f" prose-cycle-focus))))
 
 (prose-bind-modal "evil-normal:prose-mode")
+(define-key "evil-normal:prose-mode" "g l" 'prose-cycle-lens)
 (prose-bind-modal "helix-normal:prose-mode")
+(define-key "helix-normal:prose-mode" "g shift-l" 'prose-cycle-lens)

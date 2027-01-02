@@ -521,6 +521,9 @@
      (define-key km "g g"     'evil-goto-first-line)
      (define-key km "shift-g" 'evil-goto-last-line)))
  (list "evil-normal:" "helix-normal:"))
+;; Helix goes to the bottom with `g e` (matching magit-status / dired-sidebar).
+(define-key "helix-normal:feeds-search-mode" "g e" 'evil-goto-last-line)
+(define-key "helix-normal:feeds-show-mode" "g e" 'evil-goto-last-line)
 
 ;; No line-number gutter: these are list/reading views, not code (the same
 ;; per-mode option core's `define-list-mode-keys` sets).
