@@ -721,12 +721,12 @@
 ;; q dismisses the splash to the configured `startup-buffer`.
 (define (welcome-dismiss)
   (let ((choice (welcome-normalize-startup-buffer (get-option "startup-buffer"))))
-    (kill-buffer)
     (cond
       ((equal? choice "terminal") (term))
       ((equal? choice "prose")    (new-prose-buffer))
       ((equal? choice "scratch")  (switch-to-buffer "*scratch*"))
-      (else                       (new-empty-buffer)))))
+      (else                       (new-empty-buffer)))
+    (kill-buffer-named "*welcome*")))
 
 ;; Keep the welcome canvas crisp and distraction-free (no gutter line numbers,
 ;; no soft wrap breaking centered graphics, no full-width hl-line bar cutting

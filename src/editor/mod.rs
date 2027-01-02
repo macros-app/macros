@@ -192,6 +192,13 @@ enum PendingAction {
     KillBuffer(String),
     KillBufferAndWindow(String),
     KillBufferAndWindowNamed(String),
+    /// Close the active buffer with full pane → tab-group → window/app cascade.
+    CloseActiveBuffer(String),
+    /// Close workspace tab `tab_id` after confirming a modified exclusive buffer `name`.
+    CloseWorkspaceTabBuffer {
+        name: String,
+        tab_id: u64,
+    },
     /// Kill a modified remote multiplexer buffer on its host after confirmation.
     KillRemoteBuffer {
         alias: String,
