@@ -212,6 +212,51 @@ fn dired_sidebar_default_keybindings_open_focus_and_toggle(cx: &mut TestAppConte
         assert!(!sidebar_open(&ed, vcx));
         assert_eq!(pane_count(&ed, vcx), 1);
 
+        // Under the default `file-explorer = "native"`, Cmd+Shift+E / Ctrl+Shift+E
+        // focus the native GPUI sidebar and Cmd+B / Ctrl+Shift+B toggle it.
+        press(&ed, vcx, "shift-cmd-e");
+        let cmds = ed.update(vcx, |e, _| e.take_file_explorer_commands());
+        assert_eq!(
+            cmds,
+            vec![crate::workspace::FileExplorerCommand::Focus],
+            "{style:?}: shift-cmd-e routes to native explorer Focus"
+        );
+        press(&ed, vcx, "cmd-b");
+        let cmds = ed.update(vcx, |e, _| e.take_file_explorer_commands());
+        assert_eq!(
+            cmds,
+            vec![crate::workspace::FileExplorerCommand::Toggle],
+            "{style:?}: cmd-b routes to native explorer Toggle"
+        );
+        press(&ed, vcx, "ctrl-shift-e");
+        let cmds = ed.update(vcx, |e, _| e.take_file_explorer_commands());
+        assert_eq!(
+            cmds,
+            vec![crate::workspace::FileExplorerCommand::Focus],
+            "{style:?}: ctrl-shift-e routes to native explorer Focus"
+        );
+        press(&ed, vcx, "ctrl-shift-b");
+        let cmds = ed.update(vcx, |e, _| e.take_file_explorer_commands());
+        assert_eq!(
+            cmds,
+            vec![crate::workspace::FileExplorerCommand::Toggle],
+            "{style:?}: ctrl-shift-b routes to native explorer Toggle"
+        );
+
+        // Switching `file-explorer` to `"dired-sidebar"` routes all of those
+        // chords to the classic Emacs `*dired-sidebar*` pane.
+        ed.update(vcx, |e, cx| {
+            cx.update_global::<crate::settings::Settings, _>(|s, _| {
+                s.set(
+                    "file-explorer".into(),
+                    crate::settings::OptionValue::Str("dired-sidebar".into()),
+                );
+            });
+            e.script
+                .set_options(cx.global::<crate::settings::Settings>().snapshot());
+        });
+        vcx.run_until_parked();
+
         // Cmd+Shift+E opens and focuses the sidebar; Cmd+B closes it.
         press(&ed, vcx, "shift-cmd-e");
         assert!(
@@ -250,6 +295,19 @@ fn dired_sidebar_default_keybindings_open_focus_and_toggle(cx: &mut TestAppConte
         press(&ed, vcx, "cmd-b");
         assert!(!sidebar_open(&ed, vcx));
         assert_eq!(pane_count(&ed, vcx), 1);
+
+        // Restore default for the next style iteration.
+        ed.update(vcx, |e, cx| {
+            cx.update_global::<crate::settings::Settings, _>(|s, _| {
+                s.set(
+                    "file-explorer".into(),
+                    crate::settings::OptionValue::Str("native".into()),
+                );
+            });
+            e.script
+                .set_options(cx.global::<crate::settings::Settings>().snapshot());
+        });
+        vcx.run_until_parked();
     }
 }
 
